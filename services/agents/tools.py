@@ -21,7 +21,7 @@ import logging
 
 from langchain_core.tools import tool
 
-from services.rag.retrieval import search
+from services.rag import search
 
 logger = logging.getLogger(__name__)
 

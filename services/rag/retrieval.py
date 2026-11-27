@@ -34,7 +34,6 @@ from functools import lru_cache
 from typing import Callable
 
 import psycopg2
-from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from services.rag.db import connect_sync
 
@@ -286,20 +285,24 @@ def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
 # (embedding.py will own the embedder in a later commit.)
 # ---------------------------------------------------------------------------
 
-_embedder: SentenceTransformer | None = None
-_rerankers: dict[str, CrossEncoder] = {}
+_embedder = None  # SentenceTransformer, imported lazily so this module imports fast
+_rerankers: dict = {}  # model name -> CrossEncoder
 
 
-def _load_embedder() -> SentenceTransformer:
+def _load_embedder():
     global _embedder
     if _embedder is None:
+        from sentence_transformers import SentenceTransformer
+
         logger.info("Loading nomic-embed-text-v1.5 on CPU...")
         _embedder = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", device="cpu")
     return _embedder
 
 
-def _load_reranker(name: str) -> CrossEncoder:
+def _load_reranker(name: str):
     if name not in _rerankers:
+        from sentence_transformers import CrossEncoder
+
         logger.info(f"Loading cross-encoder {name} on CPU...")
         # float32 is forced: some checkpoints (mxbai) ship fp16 and fp16 on CPU is ~100x slower.
         _rerankers[name] = CrossEncoder(name, max_length=512, device=os.getenv("RERANK_DEVICE", "cpu"),

@@ -823,3 +823,52 @@ mxbai is the only candidate that beats dense-only retrieval at k=5 (hit@5 0.884 
 *Gotcha found:* mxbai ships fp16 weights; sentence-transformers loaded them as fp16 on CPU, which ran for 2+ hours without finishing the eval. `_get_reranker` now forces float32, and `RERANK_DEVICE` (default cpu) allows GPU for evals. Scores are device-independent; latency numbers above are CPU/float32.
 
 *Status:* `DEFAULT_RERANKER` unchanged (MiniLM). Switching is a latency-vs-quality call for the user. n=43 and one corpus: re-run when the golden set grows.
+
+---
+
+**[2026-11-27] RAG lives in `services/rag/`, not `services/agents/` (supersedes "Why agents/" in the 2026-10-21 ingestion entry)**
+All document ingestion and retrieval code moved to a top-level `services/rag/` package. `services/agents/tools.py` keeps only the thin `search_knowledge_base` tool; dependencies point one way, agents -> rag, never the reverse. `services/rag/requirements.txt` holds the RAG dependencies and the agents' requirements include it with `-r`.
+
+*Why:* the 2026-10-21 reasoning was to co-locate the producer (ingest) and the consumer (the tool). After the refactor the consumer is one function calling a narrow public surface, and two of the three callers (ingest CLI, eval harness) are not agents at all.
+
+*Public surface:* `search`, `Pipeline`, `Passage`, `RetrievalError`, `DEFAULT_RERANKER` from `services.rag`. Ingestion is a CLI (`python -m services.rag.ingest`), not an importable function.
+
+*Alternatives considered:* keep `services/agents/rag/` (kept the old log entry intact, but mislabels a shared capability as agent-internal). Move the move and the retrieval rewrite into one commit (unreviewable; rejected, so the move was proven separately by eval parity).
+
+*Reversibility:* easy. It was a `git mv` plus 8 import fixes.
+
+---
+
+**[2026-11-27] Retrieval is one deep module: `search()` + `Pipeline` + `Passage`**
+`services/rag/retrieval.py` exposes one front door. Vector search, keyword search, RRF fusion, reranking and the SQL are private. Behaviour was preserved: the full eval through the new interface matched the pre-refactor baseline on all 54 queries (rankings, top-1 chunks, first-hit ranks identical; rerank scores within 0.005, i.e. CPU float noise).
+
+- `Pipeline` (candidates=vector|hybrid, rerank, pool size, reranker) is chosen by the eval or by config. The LLM never sees it.
+- `Passage` carries a stable `citation_key` (`source#chunk_index`) alongside the DB UUID, which changes on every `--rebuild`.
+- `Retriever` takes its embedder, reranker and connection as constructor arguments; `search()` uses a lazily-built production instance. Importing the package loads no models.
+- Infrastructure failure raises `RetrievalError`; an empty list only ever means "searched, found nothing". An agent that reads a silent empty list as "no evidence" is worse than one that sees the tool fail.
+- The hybrid (keyword + RRF) path stays as an opt-in pipeline, default OFF, per the 2026-11-05 entry. Its eval result is unchanged.
+
+*Why:* the tool and the eval each assembled the stages themselves, so what the eval scored could drift from what agents got.
+
+*Downside:* `Passage.score` means different things per pipeline (reranker score, RRF score or cosine). It is only comparable within one `Pipeline` setting.
+
+*Tests:* `services/rag/tests/` runs against 12 hand-written chunks with hand-picked vectors on four named axes, in a throwaway `edge_test` database migrated with the real Alembic migrations (refuses any other database name). One chunk is a deliberate keyword-only trap that vector search provably cannot find.
+
+---
+
+**[2026-11-27] `source_filter` wildcards are literal characters**
+`source_filter` is typed by the LLM and went into a SQL `LIKE` pattern, so `%` and `_` acted as wildcards. They are now escaped (`ESCAPE '\'`) in the single helper both candidate stages use. Deliberate behaviour change, committed separately from the parity-checked refactor; the eval never passes `source_filter`.
+
+---
+
+**[2026-11-27] No document-level access control: the corpus is public (Distribution A)**
+Considered per-chunk clearance labels, a caller clearance in the retrieval interface and read-side redaction of stored citations. Dropped: this system detects and triages drones and helps staff plan and report from publicly releasable manuals (FM 3-01, ATP 3-01.81, AC 107-2A, the M300 manual). Labeling chunks would add a migration, a redaction path (citations are copied into LangGraph checkpoints, outside any retrieval filter) and an HNSW short-result problem, all to protect documents that are not sensitive. The single-API-key decision stands.
+
+*Revisit when:* any non-public document is ingested. That is a design task before ingestion, not a flag to add afterwards. The assumption is stated in `services/rag/README.md`.
+
+---
+
+**[2026-11-27] Connection per call stays (private to the store); a psycopg 3 pool is a Week 6 follow-up**
+`services/rag` keeps opening one fresh psycopg2 connection per query (~5 ms, thread-safe, nothing to go stale). Considered a sync pool and an async stack shared with the API. A pool is the production answer for concurrent agent runs (bounded connections, no reconnect cost) and psycopg 3's pool can health-check connections. Deferred: a new driver is a behaviour change that would blur the parity proof, and Alembic/`seed.py` still use psycopg2.
+
+*Plan:* in Week 6, when the LangGraph `AsyncPostgresSaver` (psycopg 3) and real agent DB tools arrive, adopt psycopg 3 once and add a small shared settings module for URL resolution. `services/api/database.py` (async SQLAlchemy) and `services/rag/db.py` (sync psycopg2 + pgvector adapter) are not duplicates: different drivers for different execution models, sharing one Postgres. `db.py` folds into `store.py` when that module exists.
