@@ -2,7 +2,7 @@
 
 import re
 
-from services.agents.chunking import chunk_document, short_title
+from services.rag.chunking import chunk_document, short_title
 
 
 def ws_spans(text):  # fake tokenizer: one token per whitespace-separated word

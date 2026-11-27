@@ -1,5 +1,5 @@
 """
-services/agents/chunking.py — TOC-driven, structure-aware chunking (chunker_version "toc-v1").
+services/rag/chunking.py — TOC-driven, structure-aware chunking (chunker_version "toc-v1").
 
 What it does:
     Turns a PDF's pages + its embedded table of contents (bookmarks) into chunks that

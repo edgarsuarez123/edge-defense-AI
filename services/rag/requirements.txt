@@ -1,0 +1,11 @@
+# services/rag — document ingestion + retrieval dependencies
+# sentence-transformers: nomic-embed-text-v1.5 (embedding) + cross-encoder (re-ranking)
+# pymupdf: PDF text extraction for military manuals (handles complex layouts)
+# pgvector: psycopg2 type adapter — enables embedding <=> operator in raw SQL
+# psycopg2-binary: sync PostgreSQL driver
+# transformers: Qwen tokenizer for exact 512-token chunk boundary enforcement
+sentence-transformers>=3.0.0
+pymupdf>=1.24.0
+pgvector>=0.3.0
+psycopg2-binary>=2.9.0
+transformers>=4.40.0

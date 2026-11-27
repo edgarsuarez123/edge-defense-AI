@@ -1,5 +1,5 @@
 """
-services/agents/ingest.py — RAG ingestion pipeline
+services/rag/ingest.py — RAG ingestion pipeline
 
 What it does:
     Reads PDF and TXT documents from a source directory, parses them with pymupdf,
@@ -19,7 +19,7 @@ Why it lives in services/agents/ and not services/sync/:
     side concerns. services/sync/ handles GovCloud data movement (Week 10). Putting
     ingestion there would create a false dependency on the sync layer.
 
-Chunking strategy (chunker_version "toc-v1", see services/agents/chunking.py):
+Chunking strategy (chunker_version "toc-v1", see services/rag/chunking.py):
     1. PDFs with an embedded table of contents are chunked along the TOC: subsections
        fold into their parent while they fit in MAX_TOKENS, oversized sections are
        windowed with exact page spans. Every chunk carries section_path + page range.
@@ -34,8 +34,8 @@ Embedding prefix convention (nomic-embed-text-v1.5):
     These prefixes are part of the model's training — omitting them degrades recall.
 
 Usage:
-    python -m services.agents.ingest --source data/docs/
-    python -m services.agents.ingest --source data/docs/ --dry-run
+    python -m services.rag.ingest --source data/docs/
+    python -m services.rag.ingest --source data/docs/ --dry-run
 """
 
 import argparse
@@ -53,8 +53,8 @@ import psycopg2.extensions
 from sentence_transformers import SentenceTransformer
 from transformers import AutoTokenizer
 
-from services.agents import chunking
-from services.agents.db import connect_sync
+from services.rag import chunking
+from services.rag.db import connect_sync
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)

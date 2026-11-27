@@ -1,5 +1,5 @@
 """
-services/agents/db.py — shared synchronous PostgreSQL connection helper.
+services/rag/db.py — shared synchronous PostgreSQL connection helper.
 
 What it does:
     connect_sync() returns a psycopg2 connection with the pgvector adapter registered.

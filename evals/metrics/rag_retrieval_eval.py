@@ -1,7 +1,7 @@
 """
 evals/metrics/rag_retrieval_eval.py — score retrieval against the golden set.
 
-For every golden query it runs the real retrieval stages from services/agents/tools.py
+For every golden query it runs the real retrieval stages from services/rag/retrieval.py
 and scores two orderings of the same candidate pool:
     vector  = pgvector HNSW cosine order (what you'd get with no re-ranker)
     rerank  = cross-encoder order (what search_knowledge_base returns)
@@ -32,7 +32,7 @@ from evals.metrics.retrieval_metrics import (  # noqa: E402
     Span, hit_at_k, mrr, ndcg_at_k, precision_at_k, recall_at_k,
 )
 from models.configs import mlflow_config as mcfg  # noqa: E402
-from services.agents.tools import rerank, retrieve_candidates  # noqa: E402
+from services.rag.retrieval import rerank, retrieve_candidates  # noqa: E402
 
 logger = logging.getLogger("rag_eval")
 KS = (1, 3, 5, 10)
@@ -172,7 +172,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO)
     rows, sha = load_golden(Path(args.golden))
-    from services.agents.tools import DEFAULT_RERANKER
+    from services.rag.retrieval import DEFAULT_RERANKER
     reranker = args.reranker or DEFAULT_RERANKER
     per_query, extra = evaluate(rows, reranker)
     agg = aggregate(per_query)
