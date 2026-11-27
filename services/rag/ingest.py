@@ -40,15 +40,12 @@ import argparse
 import hashlib
 import json
 import logging
-import os
-import re
 import sys
 from pathlib import Path
 
 import fitz  # pymupdf
 import psycopg2
 import psycopg2.extensions
-from transformers import AutoTokenizer
 
 from services.rag import chunking
 from services.rag.db import connect_sync
@@ -59,152 +56,36 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Constants
+# Reading a document and turning it into chunk records
 # ---------------------------------------------------------------------------
-
-MAX_TOKENS = 512
-OVERLAP_TOKENS = 50
-
-# Qwen tokenizer: load from local weights if already downloaded, else fetch
-# the tokenizer config only from HuggingFace (~10MB, not the 4GB model weights).
-# Token counts must match vLLM's tokenizer so chunk boundaries are precise.
-_MODEL_LOCAL = Path(__file__).resolve().parents[2] / "models" / "weights" / "qwen2.5-7b-awq"
-TOKENIZER_NAME = str(_MODEL_LOCAL) if _MODEL_LOCAL.exists() else "Qwen/Qwen2.5-7B-Instruct-AWQ"
-
-CHUNKER_VERSION = "toc-v1"
-MIN_TOC_ENTRIES = 5  # fewer valid bookmarks than this = no usable TOC -> paragraph fallback
-
-
-# ---------------------------------------------------------------------------
-# Lazy tokenizer singleton — loaded once, reused across all documents
-# (the embedding model lives in embedding.py)
-# ---------------------------------------------------------------------------
-
-_tokenizer = None
-
-
-def _get_tokenizer():
-    global _tokenizer
-    if _tokenizer is None:
-        logger.info(f"Loading Qwen tokenizer from {TOKENIZER_NAME} (one-time)...")
-        _tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
-    return _tokenizer
-
-
-# ---------------------------------------------------------------------------
-# PDF / text extraction
-# ---------------------------------------------------------------------------
-
-def _extract_text(path: Path) -> str:
-    """Extract full plain text from a PDF, or read a TXT file directly."""
-    if path.suffix.lower() == ".pdf":
-        doc = fitz.open(str(path))
-        pages = [page.get_text("text") for page in doc]
-        doc.close()
-        return "\n".join(pages)
-    return path.read_text(encoding="utf-8", errors="replace")
-
-
-# ---------------------------------------------------------------------------
-# Chunking
-# ---------------------------------------------------------------------------
-
-def _count_tokens(text: str) -> int:
-    return len(_get_tokenizer().encode(text, add_special_tokens=False))
-
-
-def _sliding_window(text: str) -> list[str]:
-    """
-    Split text into overlapping token windows.
-    Called only when a semantic section exceeds MAX_TOKENS — the sliding window
-    is the last resort, not the first pass.
-    """
-    tokens = _get_tokenizer().encode(text, add_special_tokens=False)
-    chunks = []
-    start = 0
-    while start < len(tokens):
-        end = min(start + MAX_TOKENS, len(tokens))
-        chunk_tokens = tokens[start:end]
-        chunks.append(_get_tokenizer().decode(chunk_tokens, skip_special_tokens=True))
-        if end == len(tokens):
-            break
-        start += MAX_TOKENS - OVERLAP_TOKENS
-    return chunks
-
-
-def _cap(text: str) -> list[str]:
-    """Return text as a single chunk, or split with sliding window if it exceeds MAX_TOKENS."""
-    if _count_tokens(text) <= MAX_TOKENS:
-        return [text]
-    return _sliding_window(text)
-
-
-def _chunk_fallback(text: str) -> list[str]:
-    """
-    Fallback chunker for unstructured documents (FAA advisories, spec sheets).
-    Splits on paragraph breaks → sentence breaks → sliding window.
-
-    This is functionally equivalent to LangChain's RecursiveCharacterTextSplitter
-    with separators=["\n\n", "\n", ". ", ""] but implemented directly to avoid
-    adding langchain-text-splitters as a dependency.
-    """
-    chunks = []
-    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
-
-    for para in paragraphs:
-        if _count_tokens(para) <= MAX_TOKENS:
-            chunks.append(para)
-            continue
-
-        # Paragraph too large — split on sentence boundaries
-        sentences = re.split(r"(?<=[.!?])\s+", para)
-        current = ""
-        for sentence in sentences:
-            candidate = (current + " " + sentence).strip()
-            if _count_tokens(candidate) <= MAX_TOKENS:
-                current = candidate
-            else:
-                if current:
-                    chunks.append(current)
-                # Single sentence that exceeds MAX_TOKENS — sliding window
-                chunks.extend(_cap(sentence))
-                current = ""
-        if current:
-            chunks.append(current)
-
-    return [c for c in chunks if c.strip()]
-
 
 def _chunk_doc(path: Path) -> list[dict]:
     """
     Return chunk records: {"content", "metadata"} for one document.
-    PDFs with a usable TOC use the structure-aware chunker; everything else falls back
-    to paragraph/sentence splitting (no page metadata).
+    Reading the file happens here; deciding how to split it is chunking.chunk()'s job.
     """
     source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-    base = {"chunker_version": CHUNKER_VERSION, "doc_title": path.stem, "source_hash": source_hash[:16]}
+    base = {"chunker_version": chunking.CHUNKER_VERSION, "doc_title": path.stem,
+            "source_hash": source_hash[:16]}
 
     if path.suffix.lower() == ".pdf":
         with fitz.open(str(path)) as doc:
             pages, toc = [p.get_text("text") for p in doc], doc.get_toc()
-        if len(chunking._valid_entries(toc)) >= MIN_TOC_ENTRIES:
-            logger.info(f"  TOC chunker → {path.name}")
-            chunks, stats = chunking.chunk_document(
-                pages, toc, chunking.hf_token_spans(_get_tokenizer()), MAX_TOKENS, OVERLAP_TOKENS)
-            logger.info(f"  headings located by text: {stats['headings_located']}/{stats['entries']}")
-            return [{
-                "content": c.content,
-                "metadata": {**base, "section_path": c.section_path, "section_level": c.section_level,
-                             "page_start": c.page_start, "page_end": c.page_end,
-                             "token_count": c.token_count},
-            } for c in chunks]
-        text = "\n".join(pages)
     else:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        pages, toc = [path.read_text(encoding="utf-8", errors="replace")], []
 
-    logger.info(f"  Paragraph fallback chunker → {path.name}")
-    return [{"content": c, "metadata": {**base, "token_count": _count_tokens(c)}}
-            for c in _chunk_fallback(text)]
+    chunks, info = chunking.chunk(pages, toc, chunking.default_tokenizer())
+    logger.info(f"  {info['tier']} chunker → {path.name}")
+    if info["tier"] == "toc":
+        logger.info(f"  headings located by text: {info['headings_located']}/{info['entries']}")
+
+    def chunk_metadata(c: chunking.Chunk) -> dict:
+        # Only the fields this chunk has (paragraph-tier chunks have no section or pages).
+        fields = {"section_path": c.section_path, "section_level": c.section_level,
+                  "page_start": c.page_start, "page_end": c.page_end, "token_count": c.token_count}
+        return {k: v for k, v in fields.items() if v is not None}
+
+    return [{"content": c.content, "metadata": {**base, **chunk_metadata(c)}} for c in chunks]
 
 
 # ---------------------------------------------------------------------------

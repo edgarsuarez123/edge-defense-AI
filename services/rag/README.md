@@ -31,12 +31,14 @@ INGEST (offline batch, manual)          RETRIEVE (every agent tool call)
 | File | Job | Status |
 |---|---|---|
 | `retrieval.py` | query -> ranked cited passages. The public interface lives here. | deepened |
-| `ingest.py` | CLI: load -> chunk -> embed -> store. Still also holds the fallback chunker, model loader and SQL. | to be split |
-| `chunking.py` | pages + table of contents -> chunks with section path and exact page span | stable |
+| `ingest.py` | CLI: read file -> `chunking.chunk()` -> `embedding` -> upsert. Still holds the SQL, to be split out. | to be split |
+| `chunking.py` | one `chunk()` front door picks a tier per document: TOC-driven (section path + exact pages) or paragraph fallback. Semantic/recursive tiers will slot in behind it. | deepened |
 | `db.py` | `connect_sync()`: one Postgres connection with the pgvector adapter | folds into `store.py` |
 | `tests/` | fixture corpus, fake models, throwaway `edge_test` database | |
 
-Planned (see `decision-log.md`): `loading.py`, `embedding.py`, `store.py`, `config.py`,
+| `embedding.py` | text -> vectors: model, `search_query`/`search_document` prefixes, breadcrumb, batching | deepened |
+
+Planned (see `decision-log.md`): `loading.py`, `store.py`, `config.py`,
 a semantic/recursive chunking tier.
 
 ## Public surface

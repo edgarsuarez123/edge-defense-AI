@@ -1,8 +1,8 @@
-"""Hand-computed cases for chunking.chunk_document. Run: python -m pytest services/agents -q"""
+"""Hand-computed cases for chunking.chunk_document. Run: python -m pytest services/rag -q"""
 
 import re
 
-from services.rag.chunking import chunk_document, short_title
+from services.rag.chunking import chunk, chunk_document, chunk_paragraphs, short_title
 
 
 def ws_spans(text):  # fake tokenizer: one token per whitespace-separated word
@@ -75,3 +75,67 @@ def test_short_title_keeps_number_and_heading_of_paragraph_bookmarks():
     assert short_title(t) == "1.1 Purpose of This Advisory Circular (AC)"
     assert short_title("Counter-UAS") == "Counter-UAS"
     assert len(short_title("x" * 300)) <= 91
+
+
+# --- tier selection and the paragraph tier ---------------------------------
+
+class FakeTokenizer:
+    """One token per whitespace-separated word; enough for encode/decode/offset mapping."""
+
+    def encode(self, text, add_special_tokens=False):
+        return text.split()
+
+    def decode(self, ids, skip_special_tokens=True):
+        return " ".join(ids)
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=True):
+        return {"offset_mapping": ws_spans(text)}
+
+
+TOK = FakeTokenizer()
+FIVE_ENTRY_TOC = [[1, f"Head {i}", 1] for i in range(5)]
+FIVE_HEADINGS_PAGE = "\n".join(f"Head {i}\nbody {i} words here" for i in range(5))
+
+
+def test_pdf_with_enough_bookmarks_uses_the_toc_tier():
+    chunks, info = chunk([FIVE_HEADINGS_PAGE], FIVE_ENTRY_TOC, TOK)
+    assert info["tier"] == "toc" and info["headings_located"] == 5
+    # Five tiny sections merge under the default min_tokens=64; the merged chunk keeps the
+    # later path. What identifies the toc tier is that it has a section path and pages at all.
+    assert chunks[0].section_path is not None and chunks[0].page_start == 1
+    assert "Head 0" in chunks[0].content
+
+
+def test_pdf_with_too_few_bookmarks_uses_the_paragraph_tier():
+    chunks, info = chunk([FIVE_HEADINGS_PAGE], FIVE_ENTRY_TOC[:4], TOK)
+    assert info == {"tier": "paragraph"}
+    assert chunks[0].section_path is None and chunks[0].page_start is None
+
+
+def test_a_text_file_is_a_single_page_with_no_toc():
+    chunks, info = chunk(["first paragraph here\n\nsecond paragraph here"], [], TOK)
+    assert info["tier"] == "paragraph"
+    assert [c.content for c in chunks] == ["first paragraph here", "second paragraph here"]
+    assert [c.token_count for c in chunks] == [3, 3]
+
+
+def test_paragraph_tier_keeps_each_small_paragraph_separate():
+    chunks = chunk_paragraphs("a b\n\nc d\n\ne f", TOK, max_tokens=100)
+    assert [c.content for c in chunks] == ["a b", "c d", "e f"]  # not merged up to the limit
+
+
+def test_oversized_paragraph_splits_on_sentences():
+    para = "One two three. Four five six. Seven eight nine."
+    chunks = chunk_paragraphs(para, TOK, max_tokens=6, overlap=1)
+    assert [c.content for c in chunks] == ["One two three. Four five six.", "Seven eight nine."]
+
+
+def test_oversized_sentence_uses_the_sliding_window_with_overlap():
+    sentence = " ".join(f"w{i}" for i in range(10))  # 10 tokens, no sentence break
+    chunks = chunk_paragraphs(sentence, TOK, max_tokens=4, overlap=1)
+    assert [c.content for c in chunks] == ["w0 w1 w2 w3", "w3 w4 w5 w6", "w6 w7 w8 w9"]
+    assert all(c.token_count <= 4 for c in chunks)
+
+
+def test_empty_text_gives_no_chunks():
+    assert chunk_paragraphs("  \n\n  ", TOK) == []

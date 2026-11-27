@@ -872,3 +872,12 @@ Considered per-chunk clearance labels, a caller clearance in the retrieval inter
 `services/rag` keeps opening one fresh psycopg2 connection per query (~5 ms, thread-safe, nothing to go stale). Considered a sync pool and an async stack shared with the API. A pool is the production answer for concurrent agent runs (bounded connections, no reconnect cost) and psycopg 3's pool can health-check connections. Deferred: a new driver is a behaviour change that would blur the parity proof, and Alembic/`seed.py` still use psycopg2.
 
 *Plan:* in Week 6, when the LangGraph `AsyncPostgresSaver` (psycopg 3) and real agent DB tools arrive, adopt psycopg 3 once and add a small shared settings module for URL resolution. `services/api/database.py` (async SQLAlchemy) and `services/rag/db.py` (sync psycopg2 + pgvector adapter) are not duplicates: different drivers for different execution models, sharing one Postgres. `db.py` folds into `store.py` when that module exists.
+
+---
+
+**[2026-11-27] Chunking has one front door: `chunking.chunk()` picks the tier**
+The paragraph/sentence fallback chunker, its sliding window and the tokenizer loader moved from `ingest.py` into `chunking.py`. `chunk(pages, toc, tokenizer)` chooses a tier per document (`toc` when the PDF has at least 5 usable bookmarks, else `paragraph`) and returns `(chunks, info)`; `ingest.py` only reads the file and builds records. `ingest.py` no longer calls the chunker's private `_valid_entries`.
+
+*No behaviour change:* old and new chunkers produce byte-identical records (content and metadata JSON) on all three corpus PDFs through the toc tier, and on the same three flattened to text through the paragraph tier; the new output also matches all 418 chunks stored in `document_chunks`. No eval re-run was needed (retrieval and the stored data are untouched).
+
+*Known gap, deliberately not fixed here:* paragraph-tier chunks carry no page or section metadata and each paragraph is its own chunk (small neighbours are not merged), so the old comment calling it equivalent to LangChain's `RecursiveCharacterTextSplitter` was inaccurate and was corrected. The planned semantic/recursive tiers sit behind `chunk()` and can give the fallback pages, since `chunk()` already receives per-page text. No corpus document uses the paragraph tier today.
