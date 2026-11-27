@@ -103,6 +103,21 @@ def test_source_filter_keeps_only_matching_documents(retriever):
     assert got and all(p.source.startswith("bravo") for p in got)
 
 
+@pytest.mark.parametrize("mode", ["vector", "hybrid"])
+@pytest.mark.parametrize("wildcard_filter", ["%", "_lpha", "alpha%flight"])
+def test_source_filter_wildcards_are_literal_characters(retriever, mode, wildcard_filter):
+    # "%" and "_" mean "anything" in a SQL LIKE. The filter is typed by the LLM, so they must
+    # be matched as ordinary characters: none of these is a real document-name prefix.
+    pipeline = Pipeline(candidates=mode, rerank=False)
+    assert retriever.search(WIND, top_k=12, source_filter=wildcard_filter, pipeline=pipeline) == []
+
+
+def test_source_filter_still_matches_a_real_prefix_containing_an_underscore(retriever):
+    # Guards against over-escaping: "alpha_flight" is a genuine prefix and must still match.
+    got = retriever.search(WIND, top_k=12, source_filter="alpha_flight", pipeline=VECTOR_ONLY)
+    assert got and all(p.source == "alpha_flight_rules.pdf" for p in got)
+
+
 def test_no_match_is_an_empty_list_not_an_error(retriever):
     assert retriever.search(WIND, top_k=5, source_filter="zzz") == []
 

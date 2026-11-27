@@ -241,9 +241,16 @@ class Retriever:
 # Private helpers (pure)
 # ---------------------------------------------------------------------------
 
+def _escape_like(text: str) -> str:
+    """Make '%', '_' and '\\' ordinary characters inside a LIKE pattern."""
+    return re.sub(r"([\\%_])", r"\\\1", text)
+
+
 def _where(source_filter: str | None) -> tuple[str, list]:
+    # source_filter is typed by the LLM. Escaped so "%" or "_" in it cannot act as wildcards
+    # and match documents the model did not name; ESCAPE says which character does the escaping.
     if source_filter:
-        return "WHERE source_doc LIKE %s", [f"{source_filter}%"]
+        return "WHERE source_doc LIKE %s ESCAPE '\\'", [f"{_escape_like(source_filter)}%"]
     return "", []
 
 
