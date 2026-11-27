@@ -1,5 +1,5 @@
 """
-services/agents/chunking.py — TOC-driven, structure-aware chunking (chunker_version "toc-v1").
+services/rag/chunking.py — TOC-driven, structure-aware chunking (chunker_version "toc-v1").
 
 What it does:
     Turns a PDF's pages + its embedded table of contents (bookmarks) into chunks that
@@ -20,14 +20,36 @@ Algorithm (hierarchical greedy packing):
     5. Chunks under min_tokens are merged into the adjacent contiguous chunk (kills
        heading-only stubs).
 
-Known limits: running headers/footers on each page stay in the text; docs without a
-usable TOC fall back to the paragraph chunker in ingest.py (no page metadata).
+Tiers (chunk() picks one per document):
+    1. "toc"       PDFs with at least MIN_TOC_ENTRIES usable bookmarks: the algorithm above.
+    2. "paragraph" everything else (TXT files, PDFs without a TOC): paragraph -> sentence ->
+                   sliding-window splitting. No section path and no page metadata.
+    Semantic and recursive tiers are planned to slot in behind chunk() without changing it.
+
+Known limits: running headers/footers on each page stay in the text. Each paragraph in the
+paragraph tier becomes its own chunk (small neighbours are not merged), unlike the toc tier.
 """
 
 import bisect
+import logging
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Callable
+
+logger = logging.getLogger(__name__)
+
+CHUNKER_VERSION = "toc-v1"
+MAX_TOKENS = 512
+OVERLAP_TOKENS = 50
+MIN_TOC_ENTRIES = 5  # fewer valid bookmarks than this = no usable TOC -> paragraph tier
+
+# Qwen tokenizer: load from local weights if already downloaded, else fetch the tokenizer
+# config only from HuggingFace (~10MB, not the 4GB model weights). Token counts must match
+# vLLM's tokenizer so chunk boundaries are precise.
+_MODEL_LOCAL = Path(__file__).resolve().parents[2] / "models" / "weights" / "qwen2.5-7b-awq"
+TOKENIZER_NAME = str(_MODEL_LOCAL) if _MODEL_LOCAL.exists() else "Qwen/Qwen2.5-7B-Instruct-AWQ"
 
 TokenSpans = Callable[[str], list[tuple[int, int]]]  # text -> (start, end) char span per token
 
@@ -37,11 +59,12 @@ _SKIP_TITLES = {"contents", "table of contents", "figures", "tables", "list of f
 
 @dataclass
 class Chunk:
+    """section_path/section_level/page_start/page_end are None for paragraph-tier chunks."""
     content: str
-    section_path: str
-    section_level: int
-    page_start: int
-    page_end: int
+    section_path: str | None
+    section_level: int | None
+    page_start: int | None
+    page_end: int | None
     token_count: int
 
 
@@ -182,3 +205,104 @@ def chunk_document(
                 break
             i += step
     return chunks, {"entries": len(entries), "headings_located": located}
+
+
+# ---------------------------------------------------------------------------
+# Tokenizer
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=1)
+def default_tokenizer():
+    """The Qwen tokenizer, loaded once. Imported lazily so this module imports fast."""
+    from transformers import AutoTokenizer
+
+    logger.info(f"Loading Qwen tokenizer from {TOKENIZER_NAME} (one-time)...")
+    return AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: paragraph / sentence fallback (no TOC, so no section or page metadata)
+# ---------------------------------------------------------------------------
+
+def _count_tokens(text: str, tokenizer) -> int:
+    return len(tokenizer.encode(text, add_special_tokens=False))
+
+
+def _sliding_window(text: str, tokenizer, max_tokens: int, overlap: int) -> list[str]:
+    """
+    Split text into overlapping token windows.
+    Called only when a unit exceeds max_tokens: the last resort, not the first pass.
+    """
+    tokens = tokenizer.encode(text, add_special_tokens=False)
+    chunks = []
+    start = 0
+    while start < len(tokens):
+        end = min(start + max_tokens, len(tokens))
+        chunks.append(tokenizer.decode(tokens[start:end], skip_special_tokens=True))
+        if end == len(tokens):
+            break
+        start += max_tokens - overlap
+    return chunks
+
+
+def _cap(text: str, tokenizer, max_tokens: int, overlap: int) -> list[str]:
+    """Return text as a single chunk, or split with the sliding window if it is too long."""
+    if _count_tokens(text, tokenizer) <= max_tokens:
+        return [text]
+    return _sliding_window(text, tokenizer, max_tokens, overlap)
+
+
+def chunk_paragraphs(text: str, tokenizer, max_tokens: int = MAX_TOKENS,
+                     overlap: int = OVERLAP_TOKENS) -> list[Chunk]:
+    """
+    Splits on paragraph breaks -> sentence breaks -> sliding window. Each paragraph that fits
+    is its own chunk (unlike LangChain's RecursiveCharacterTextSplitter, small neighbours are
+    NOT merged up to the size limit).
+    """
+    pieces = []
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+
+    for para in paragraphs:
+        if _count_tokens(para, tokenizer) <= max_tokens:
+            pieces.append(para)
+            continue
+
+        # Paragraph too large: split on sentence boundaries
+        sentences = re.split(r"(?<=[.!?])\s+", para)
+        current = ""
+        for sentence in sentences:
+            candidate = (current + " " + sentence).strip()
+            if _count_tokens(candidate, tokenizer) <= max_tokens:
+                current = candidate
+            else:
+                if current:
+                    pieces.append(current)
+                # Single sentence over the limit: sliding window
+                pieces.extend(_cap(sentence, tokenizer, max_tokens, overlap))
+                current = ""
+        if current:
+            pieces.append(current)
+
+    return [Chunk(c, None, None, None, None, _count_tokens(c, tokenizer)) for c in pieces if c.strip()]
+
+
+# ---------------------------------------------------------------------------
+# The front door: pick a tier, return chunks
+# ---------------------------------------------------------------------------
+
+def chunk(
+    pages: list[str],
+    toc: list,
+    tokenizer,
+    max_tokens: int = MAX_TOKENS,
+    overlap: int = OVERLAP_TOKENS,
+) -> tuple[list[Chunk], dict]:
+    """
+    Chunk one document. pages = text per page (a TXT file is a single "page"); toc = PDF
+    bookmarks, [] if none. Returns (chunks, info) where info["tier"] is "toc" or "paragraph"
+    and, for "toc", the heading-location stats.
+    """
+    if len(_valid_entries(toc)) >= MIN_TOC_ENTRIES:
+        chunks, stats = chunk_document(pages, toc, hf_token_spans(tokenizer), max_tokens, overlap)
+        return chunks, {"tier": "toc", **stats}
+    return chunk_paragraphs("\n".join(pages), tokenizer, max_tokens, overlap), {"tier": "paragraph"}

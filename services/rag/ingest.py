@@ -1,0 +1,169 @@
+"""
+services/rag/ingest.py — RAG ingestion pipeline
+
+What it does:
+    Reads PDF and TXT documents from a source directory, parses them with pymupdf,
+    splits them into ≤512-token chunks (TOC-driven, paragraph fallback), embeds each
+    chunk with nomic-embed-text-v1.5 via embedding.py (CPU), and upserts into the document_chunks
+    table in PostgreSQL through store.py. Idempotent: the unique index on
+    (source_doc, content_hash) means re-runs skip already-ingested chunks.
+
+Why it exists:
+    search_knowledge_base is the only way agents retrieve factual context. Without
+    ingested documents, agents have no grounding and generate hallucinated citations.
+    This script is a manual batch job — it runs when the document set changes, not
+    at query time.
+
+Why it lives in services/rag/ and not services/sync/ or services/agents/:
+    Ingestion and retrieval are one capability that the agents, the eval and this CLI all
+    use, so it is its own package. services/sync/ handles GovCloud data movement (Week 10);
+    putting ingestion there would create a false dependency on the sync layer.
+
+Chunking strategy (chunker_version "toc-v1", see services/rag/chunking.py):
+    1. PDFs with an embedded table of contents are chunked along the TOC: subsections
+       fold into their parent while they fit in MAX_TOKENS, oversized sections are
+       windowed with exact page spans. Every chunk carries section_path + page range.
+    2. Anything else (TXT files, PDFs without a TOC) falls back to paragraph/sentence
+       splitting (no page metadata). Replaces the old numbered-heading regex chunker.
+    The embedded text is prefixed with "<doc> > <section path>" for retrieval; the stored
+    `content` stays clean so agents see (and cite) the original text.
+
+Embedding text format (prefixes, breadcrumb, batching): see embedding.py. It is the single
+place that decides what text the model sees, for both ingestion and queries.
+
+Usage:
+    python -m services.rag.ingest --source data/docs/
+    python -m services.rag.ingest --source data/docs/ --dry-run
+"""
+
+import argparse
+import hashlib
+import logging
+import sys
+from pathlib import Path
+
+import fitz  # pymupdf
+
+from services.rag import chunking
+from services.rag.embedding import PassageText, default_embedder
+from services.rag.store import ChunkStore, NewChunk
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Reading a document and turning it into chunk records
+# ---------------------------------------------------------------------------
+
+def _chunk_doc(path: Path) -> list[dict]:
+    """
+    Return chunk records: {"content", "metadata"} for one document.
+    Reading the file happens here; deciding how to split it is chunking.chunk()'s job.
+    """
+    source_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    base = {"chunker_version": chunking.CHUNKER_VERSION, "doc_title": path.stem,
+            "source_hash": source_hash[:16]}
+
+    if path.suffix.lower() == ".pdf":
+        with fitz.open(str(path)) as doc:
+            pages, toc = [p.get_text("text") for p in doc], doc.get_toc()
+    else:
+        pages, toc = [path.read_text(encoding="utf-8", errors="replace")], []
+
+    chunks, info = chunking.chunk(pages, toc, chunking.default_tokenizer())
+    logger.info(f"  {info['tier']} chunker → {path.name}")
+    if info["tier"] == "toc":
+        logger.info(f"  headings located by text: {info['headings_located']}/{info['entries']}")
+
+    def chunk_metadata(c: chunking.Chunk) -> dict:
+        # Only the fields this chunk has (paragraph-tier chunks have no section or pages).
+        fields = {"section_path": c.section_path, "section_level": c.section_level,
+                  "page_start": c.page_start, "page_end": c.page_end, "token_count": c.token_count}
+        return {k: v for k, v in fields.items() if v is not None}
+
+    return [{"content": c.content, "metadata": {**base, **chunk_metadata(c)}} for c in chunks]
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def ingest(source_dir: str, dry_run: bool = False, rebuild: bool = False) -> None:
+    source_path = Path(source_dir)
+    if not source_path.exists():
+        logger.error(f"Source directory not found: {source_path}")
+        sys.exit(1)
+
+    docs = sorted(
+        list(source_path.glob("**/*.pdf")) + list(source_path.glob("**/*.txt"))
+    )
+    if not docs:
+        logger.error(f"No PDF or TXT files found in {source_path}")
+        sys.exit(1)
+
+    logger.info(f"Found {len(docs)} document(s) in {source_path}")
+
+    embedder = default_embedder()
+    store = ChunkStore()
+
+    total_inserted = 0
+    total_skipped = 0
+
+    for doc_path in docs:
+        source_doc = doc_path.name
+        logger.info(f"Processing {source_doc}...")
+
+        records = _chunk_doc(doc_path)
+        if not records:
+            logger.warning(f"  No chunks produced for {source_doc} — skipping")
+            continue
+
+        logger.info(f"  {len(records)} chunks")
+
+        # embedding.py owns the text format (prefix + "<doc> > <section>" breadcrumb) and
+        # batching, so ingest and retrieval cannot drift apart.
+        embeddings = embedder.embed_passages([
+            PassageText(r["content"], r["metadata"].get("doc_title"), r["metadata"].get("section_path"))
+            for r in records
+        ])
+
+        if dry_run:
+            logger.info(f"  [dry-run] {len(records)} chunks for {source_doc} — not writing")
+            inserted, skipped = len(records), 0
+        else:
+            inserted, skipped = store.add_document(
+                source_doc,
+                [NewChunk(r["content"], e, r["metadata"]) for r, e in zip(records, embeddings)],
+                rebuild=rebuild,
+            )
+        logger.info(f"  Inserted: {inserted} | Skipped (already exists): {skipped}")
+        total_inserted += inserted
+        total_skipped += skipped
+
+    logger.info(
+        f"Ingestion complete. Total inserted: {total_inserted} | "
+        f"Total skipped: {total_skipped}"
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Ingest Distribution A documents into pgvector RAG store"
+    )
+    parser.add_argument(
+        "--source", required=True, help="Directory containing PDF/TXT documents"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Parse and chunk without writing to the database",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Delete each ingested document's existing chunks first (use after changing "
+             "the chunker; without it, hash dedup would mix old and new chunks)",
+    )
+    args = parser.parse_args()
+    ingest(args.source, dry_run=args.dry_run, rebuild=args.rebuild)
