@@ -21,7 +21,7 @@ import logging
 
 from langchain_core.tools import tool
 
-from services.rag.retrieval import rerank, retrieve_candidates
+from services.rag.retrieval import search
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +46,11 @@ def search_knowledge_base(
         top_k: Maximum number of chunks to return (default 5).
         source_filter: Optional document name prefix to restrict results (e.g. "FM 3-01").
     """
-    # Over-fetch 3x so the cross-encoder has enough candidates to reorder.
-    candidates = retrieve_candidates(query, top_k * 3, source_filter)
-    if not candidates:
+    # All retrieval logic lives in services.rag.retrieval. This wrapper only reshapes the
+    # result into the dicts the LLM sees. A RetrievalError (DB/model failure) propagates on
+    # purpose: "the search broke" must not look like "nothing relevant exists".
+    passages = search(query, top_k, source_filter)
+    if not passages:
         logger.warning(
             "search_knowledge_base returned no results. "
             "Run: python -m services.rag.ingest --source data/docs/"
@@ -56,16 +58,17 @@ def search_knowledge_base(
         return []
     return [
         {
-            "content": c["content"],
-            "source": c["source"],
-            "score": c["score"],
+            "content": p.content,
+            "source": p.source,
+            "score": p.score,
             # Citation fields (None for legacy / fallback-chunked rows without them).
-            "section_path": c["metadata"].get("section_path"),
-            "page_start": c["metadata"].get("page_start"),
-            "page_end": c["metadata"].get("page_end"),
-            "metadata": c["metadata"],
+            "section_path": p.section_path,
+            "page_start": p.page_start,
+            "page_end": p.page_end,
+            "citation_key": p.citation_key,
+            "metadata": p.metadata,
         }
-        for c in rerank(query, candidates)[:top_k]
+        for p in passages
     ]
 
 

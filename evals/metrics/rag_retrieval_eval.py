@@ -32,7 +32,7 @@ from evals.metrics.retrieval_metrics import (  # noqa: E402
     Span, hit_at_k, mrr, ndcg_at_k, precision_at_k, recall_at_k,
 )
 from models.configs import mlflow_config as mcfg  # noqa: E402
-from services.rag.retrieval import rerank, retrieve_candidates  # noqa: E402
+from services.rag.retrieval import Passage, Pipeline, search  # noqa: E402
 
 logger = logging.getLogger("rag_eval")
 KS = (1, 3, 5, 10)
@@ -48,12 +48,12 @@ def load_golden(path: Path) -> tuple[list[dict], str]:
     return rows, hashlib.sha256(raw).hexdigest()[:12]
 
 
-def to_span(chunk: dict, cache: dict) -> Span:
-    key = (chunk["source"], chunk["content"])
+def to_span(chunk: Passage, cache: dict) -> Span:
+    key = (chunk.source, chunk.content)
     if key not in cache:
-        cache[key] = locate(chunk["content"], chunk["source"], chunk.get("metadata"))
+        cache[key] = locate(chunk.content, chunk.source, chunk.metadata)
     loc = cache[key]
-    return Span(chunk["source"], *loc) if loc else Span("<unlocated>", 0, 0)
+    return Span(chunk.source, *loc) if loc else Span("<unlocated>", 0, 0)
 
 
 def score(retrieved: list[Span], gold: list[Span]) -> dict:
@@ -70,14 +70,18 @@ def evaluate(rows: list[dict], reranker: str | None = None) -> tuple[list[dict],
     cache: dict = {}
     per_query, unlocated = [], 0
     for r in rows:
-        cands = retrieve_candidates(r["query"], FETCH_K)
-        hyb = retrieve_candidates(r["query"], FETCH_K, mode="hybrid")
-        ranked = rerank(r["query"], cands, reranker)
-        pipes = {"vector": cands[:max(KS)], "hybrid": hyb[:max(KS)],
-                 "rerank": ranked[:max(KS)], "hybrid_rerank": rerank(r["query"], hyb, reranker)[:max(KS)]}
+        # Same four orderings as before, now each one a single call through the retrieval
+        # interface, with the candidate pool pinned to FETCH_K so they stay comparable.
+        def run(candidates: str, rerank: bool) -> list[Passage]:
+            return search(r["query"], top_k=max(KS), pipeline=Pipeline(
+                candidates=candidates, rerank=rerank, fetch_k=FETCH_K, reranker=reranker))
+
+        ranked = run("vector", True)
+        pipes = {"vector": run("vector", False), "hybrid": run("hybrid", False),
+                 "rerank": ranked, "hybrid_rerank": run("hybrid", True)}
         gold = [Span(g["doc"], g["page_start"], g["page_end"], g["grade"]) for g in r["relevant"]]
         rec = {"id": r["id"], "type": r["type"], "answerable": r["answerable"], "query": r["query"],
-               "top_rerank_score": ranked[0]["score"] if ranked else None}
+               "top_rerank_score": ranked[0].score if ranked else None}
         for name, chunks in pipes.items():
             spans = [to_span(c, cache) for c in chunks]
             unlocated += sum(s.doc == "<unlocated>" for s in spans) if name == "rerank" else 0

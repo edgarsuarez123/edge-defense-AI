@@ -66,8 +66,10 @@ class FakeReranker:
 
     def __init__(self, score_fn):
         self.score_fn = score_fn
+        self.seen: list[int] = []  # how many pairs each predict() call was asked to score
 
     def predict(self, pairs):
+        self.seen.append(len(pairs))
         return [self.score_fn(q, p) for q, p in pairs]
 
 
