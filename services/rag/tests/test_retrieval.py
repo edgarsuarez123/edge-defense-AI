@@ -12,8 +12,8 @@ Known ranking, query "wind limit" = pure weather axis (cosine to each chunk):
 import psycopg2
 import pytest
 
-from services.rag.db import connect_sync
 from services.rag.retrieval import Pipeline, RetrievalError, Retriever, _rrf
+from services.rag.store import ChunkStore
 from services.rag.tests.conftest import FakeEmbedder, FakeReranker
 from services.rag.tests.fixtures import TRAP, vec
 
@@ -41,9 +41,9 @@ def loves_jamming(query, passage):
 @pytest.fixture
 def make_retriever(corpus):
     """Retriever wired to the fixture corpus; the reranker is a fake we can inspect."""
-    def make(reranker=None, connect=connect_sync, embedder=None):
+    def make(reranker=None, store=None, embedder=None):
         reranker = reranker or FakeReranker(loves_jamming)
-        return Retriever(embedder or FakeEmbedder(QUERIES), lambda name: reranker, connect)
+        return Retriever(embedder or FakeEmbedder(QUERIES), lambda name: reranker, store or ChunkStore())
     return make
 
 
@@ -158,7 +158,7 @@ def test_database_failure_raises_retrieval_error(make_retriever):
         raise psycopg2.OperationalError("connection refused")
 
     with pytest.raises(RetrievalError, match="database"):
-        make_retriever(connect=db_down).search(WIND)
+        make_retriever(store=ChunkStore(connect=db_down)).search(WIND)
 
 
 def test_embedder_failure_raises_retrieval_error(make_retriever):

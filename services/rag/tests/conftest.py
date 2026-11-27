@@ -122,3 +122,16 @@ def corpus(test_db_url, monkeypatch):
     conn.commit()
     conn.close()
     return CHUNKS
+
+
+@pytest.fixture
+def empty_table(test_db_url, monkeypatch):
+    """edge_test with an empty document_chunks table, and the code under test pointed at it."""
+    _assert_test_db(test_db_url)
+    monkeypatch.setenv("DATABASE_SYNC_URL", test_db_url)
+    conn = psycopg2.connect(_plain(test_db_url))
+    with conn.cursor() as cur:
+        cur.execute("TRUNCATE document_chunks")
+    conn.commit()
+    conn.close()
+    return test_db_url

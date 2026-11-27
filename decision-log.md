@@ -881,3 +881,16 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 *No behaviour change:* old and new chunkers produce byte-identical records (content and metadata JSON) on all three corpus PDFs through the toc tier, and on the same three flattened to text through the paragraph tier; the new output also matches all 418 chunks stored in `document_chunks`. No eval re-run was needed (retrieval and the stored data are untouched).
 
 *Known gap, deliberately not fixed here:* paragraph-tier chunks carry no page or section metadata and each paragraph is its own chunk (small neighbours are not merged), so the old comment calling it equivalent to LangChain's `RecursiveCharacterTextSplitter` was inaccurate and was corrected. The planned semantic/recursive tiers sit behind `chunk()` and can give the fallback pages, since `chunk()` already receives per-page text. No corpus document uses the paragraph tier today.
+
+---
+
+**[2026-11-27] `store.py` owns every SQL statement on `document_chunks`; `db.py` is gone**
+`ChunkStore` provides `add_document` (idempotent via the `(source_doc, content_hash)` unique index; one transaction per document, so `--rebuild` rolls back instead of leaving a half-empty document), `vector_search` and `keyword_search`. The connection helper (`connect_sync`) folded into it as a private function, so `services/rag/` no longer has a second `db.py`. `retrieval.py` and `ingest.py` contain no SQL and no `psycopg2` import. Database failures raise `StoreError`; retrieval turns that into `RetrievalError`, ingest lets it stop the run.
+
+*Why:* the table's columns, metadata keys and query shapes were defined in two files that had to agree silently (`ingest.py` wrote, `retrieval.py` read). Now there is one definition, and the wildcard-escaping fix for `source_filter` lives next to the only SQL that uses it.
+
+*Responsibility split:* retrieval still decides which query terms to search for (stopwords, tokenisation); the store only knows how to run them (the `to_tsquery('simple', ...)` syntax).
+
+*Verification:* new ingest code run end-to-end on the three real PDFs into a scratch database, compared row by row with the real corpus (content, hash, metadata, embeddings); full eval through the new store compared with the pre-refactor baseline.
+
+*Not changed:* connection per call stays (see the 2026-11-27 connection entry); a psycopg 3 pool will be a change local to this one file.

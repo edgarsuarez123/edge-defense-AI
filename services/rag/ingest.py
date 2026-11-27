@@ -5,7 +5,7 @@ What it does:
     Reads PDF and TXT documents from a source directory, parses them with pymupdf,
     splits them into ≤512-token chunks (TOC-driven, paragraph fallback), embeds each
     chunk with nomic-embed-text-v1.5 via embedding.py (CPU), and upserts into the document_chunks
-    table in PostgreSQL via psycopg2 + pgvector. Idempotent: the unique index on
+    table in PostgreSQL through store.py. Idempotent: the unique index on
     (source_doc, content_hash) means re-runs skip already-ingested chunks.
 
 Why it exists:
@@ -38,18 +38,15 @@ Usage:
 
 import argparse
 import hashlib
-import json
 import logging
 import sys
 from pathlib import Path
 
 import fitz  # pymupdf
-import psycopg2
-import psycopg2.extensions
 
 from services.rag import chunking
-from services.rag.db import connect_sync
 from services.rag.embedding import PassageText, default_embedder
+from services.rag.store import ChunkStore, NewChunk
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -89,83 +86,6 @@ def _chunk_doc(path: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Database
-# ---------------------------------------------------------------------------
-
-def _connect_db() -> psycopg2.extensions.connection:
-    """
-    Open a psycopg2 connection and register the pgvector type adapter.
-
-    Why psycopg2 (not asyncpg) here:
-        The ingestion script is a batch CLI job. Async adds complexity with no
-        throughput benefit for sequential file processing. psycopg2 is simpler
-        and correct for this use case.
-
-    Why register_vector:
-        Without it, passing a numpy array as a query parameter raises
-        "can't adapt type 'numpy.ndarray'". register_vector teaches psycopg2
-        how to serialize numpy arrays as the PostgreSQL vector type.
-    """
-    return connect_sync()
-
-
-def _upsert_chunks(
-    conn: psycopg2.extensions.connection,
-    source_doc: str,
-    records: list[dict],
-    embeddings: list,
-    dry_run: bool,
-    rebuild: bool = False,
-) -> tuple[int, int]:
-    """
-    Insert chunks into document_chunks. Returns (inserted, skipped).
-
-    Why ON CONFLICT DO NOTHING (no conflict target):
-        The unique index is defined as CREATE UNIQUE INDEX ... (source_doc, content_hash).
-        PostgreSQL supports conflict target inference for unique indexes, but omitting
-        the target and using DO NOTHING catches any unique violation safely. This is
-        idempotent: re-running the script on an already-ingested document is a no-op.
-    """
-    if dry_run:
-        logger.info(f"  [dry-run] {len(records)} chunks for {source_doc} — not writing")
-        return len(records), 0
-
-    inserted = 0
-    skipped = 0
-    with conn.cursor() as cur:
-        if rebuild:
-            # Delete + insert share one transaction (committed below): a failure leaves
-            # the old chunks intact rather than a half-empty document.
-            cur.execute("DELETE FROM document_chunks WHERE source_doc = %s", (source_doc,))
-            logger.info(f"  --rebuild: removed {cur.rowcount} existing chunks for {source_doc}")
-        for i, (rec, embedding) in enumerate(zip(records, embeddings)):
-            chunk = rec["content"]
-            content_hash = hashlib.sha256(chunk.encode()).hexdigest()
-            cur.execute(
-                """
-                INSERT INTO document_chunks
-                    (source_doc, chunk_index, content, embedding, content_hash, metadata)
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT DO NOTHING
-                """,
-                (
-                    source_doc,
-                    i,
-                    chunk,
-                    embedding,  # numpy array — pgvector adapter handles serialization
-                    content_hash,
-                    json.dumps({**rec["metadata"], "chunk_index": i, "total_chunks": len(records)}),
-                ),
-            )
-            if cur.rowcount > 0:
-                inserted += 1
-            else:
-                skipped += 1
-    conn.commit()
-    return inserted, skipped
-
-
-# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -185,7 +105,7 @@ def ingest(source_dir: str, dry_run: bool = False, rebuild: bool = False) -> Non
     logger.info(f"Found {len(docs)} document(s) in {source_path}")
 
     embedder = default_embedder()
-    conn = None if dry_run else _connect_db()
+    store = ChunkStore()
 
     total_inserted = 0
     total_skipped = 0
@@ -208,13 +128,18 @@ def ingest(source_dir: str, dry_run: bool = False, rebuild: bool = False) -> Non
             for r in records
         ])
 
-        inserted, skipped = _upsert_chunks(conn, source_doc, records, embeddings, dry_run, rebuild)
+        if dry_run:
+            logger.info(f"  [dry-run] {len(records)} chunks for {source_doc} — not writing")
+            inserted, skipped = len(records), 0
+        else:
+            inserted, skipped = store.add_document(
+                source_doc,
+                [NewChunk(r["content"], e, r["metadata"]) for r, e in zip(records, embeddings)],
+                rebuild=rebuild,
+            )
         logger.info(f"  Inserted: {inserted} | Skipped (already exists): {skipped}")
         total_inserted += inserted
         total_skipped += skipped
-
-    if conn:
-        conn.close()
 
     logger.info(
         f"Ingestion complete. Total inserted: {total_inserted} | "

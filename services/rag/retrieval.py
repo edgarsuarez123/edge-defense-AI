@@ -33,10 +33,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
-import psycopg2
-
-from services.rag.db import connect_sync
 from services.rag.embedding import default_embedder
+from services.rag.store import ChunkStore, StoreError
 
 logger = logging.getLogger(__name__)
 
@@ -125,14 +123,13 @@ class Retriever:
     """
     embedder is anything with embed_query(text) -> vector (embedding.Embedder in production).
     get_reranker(name) returns a model with predict(pairs); it is a callable so models load
-    lazily on first use. connect opens one fresh connection per query (a pool is a Week 6
-    follow-up; per-call is safe across LangGraph's thread pool and costs about 5ms).
+    lazily on first use. store is the ChunkStore that owns every SQL statement.
     """
 
-    def __init__(self, embedder, get_reranker: Callable, connect: Callable):
+    def __init__(self, embedder, get_reranker: Callable, store: ChunkStore):
         self._embedder = embedder
         self._get_reranker = get_reranker
-        self._connect = connect
+        self._store = store
 
     def search(
         self,
@@ -159,27 +156,16 @@ class Retriever:
             query_vec = self._embedder.embed_query(query)
         except Exception as e:
             raise RetrievalError(f"embedding the query failed: {e}") from e
-        where, wparams = _where(source_filter)
-        rows = self._run(
-            f"""
-            SELECT id, content, source_doc, metadata,
-                   1 - (embedding <=> %s) AS cosine_similarity
-            FROM document_chunks {where}
-            ORDER BY embedding <=> %s
-            LIMIT %s
-            """,
-            [query_vec, *wparams, query_vec, fetch_k],
-        )
-        return [
-            {"id": str(i), "content": c, "source": src, "metadata": md or {}, "cosine": float(cos)}
-            for i, c, src, md, cos in rows
-        ]
+        try:
+            return self._store.vector_search(query_vec, fetch_k, source_filter)
+        except StoreError as e:
+            raise RetrievalError(str(e)) from e
 
     # -- stage 1b: keyword --------------------------------------------------
 
     def _keyword_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
         """
-        OR of the query's non-stopword terms against the 'simple' tsvector.
+        OR of the query's non-stopword terms against the full-text index (the store runs it).
         Caveat: ts_rank_cd has no IDF, so rare terms are not weighted above common ones;
         fusion + the cross-encoder compensate. Revisit with real BM25 if the eval says so.
         """
@@ -187,25 +173,10 @@ class Retriever:
             t for t in dict.fromkeys(re.findall(r"[a-z0-9]+", query.lower()))
             if t not in _STOPWORDS and (len(t) > 1 or t.isdigit())
         ]
-        if not terms:
-            return []
-        tsq = " | ".join(terms)
-        where, wparams = _where(source_filter)
-        clause = "content_tsv @@ to_tsquery('simple', %s)"
-        where = f"{where} AND {clause}" if where else f"WHERE {clause}"
-        rows = self._run(
-            f"""
-            SELECT id, content, source_doc, metadata
-            FROM document_chunks {where}
-            ORDER BY ts_rank_cd(content_tsv, to_tsquery('simple', %s), 32) DESC
-            LIMIT %s
-            """,
-            [*wparams, tsq, tsq, fetch_k],
-        )
-        return [
-            {"id": str(i), "content": c, "source": src, "metadata": md or {}, "cosine": None}
-            for i, c, src, md in rows
-        ]
+        try:
+            return self._store.keyword_search(terms, fetch_k, source_filter)
+        except StoreError as e:
+            raise RetrievalError(str(e)) from e
 
     # -- stage 2: rerank ----------------------------------------------------
 
@@ -222,37 +193,10 @@ class Retriever:
         scored = [{**h, "score": float(s)} for h, s in zip(hits, scores)]
         return sorted(scored, key=lambda h: h["score"], reverse=True)
 
-    # -- database -----------------------------------------------------------
-
-    def _run(self, sql: str, params: list) -> list[tuple]:
-        try:
-            conn = self._connect()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(sql, params)
-                    return cur.fetchall()
-            finally:
-                conn.close()
-        except psycopg2.Error as e:
-            raise RetrievalError(f"database query failed: {e}") from e
-
 
 # ---------------------------------------------------------------------------
 # Private helpers (pure)
 # ---------------------------------------------------------------------------
-
-def _escape_like(text: str) -> str:
-    """Make '%', '_' and '\\' ordinary characters inside a LIKE pattern."""
-    return re.sub(r"([\\%_])", r"\\\1", text)
-
-
-def _where(source_filter: str | None) -> tuple[str, list]:
-    # source_filter is typed by the LLM. Escaped so "%" or "_" in it cannot act as wildcards
-    # and match documents the model did not name; ESCAPE says which character does the escaping.
-    if source_filter:
-        return "WHERE source_doc LIKE %s ESCAPE '\\'", [f"{_escape_like(source_filter)}%"]
-    return "", []
-
 
 def _rrf(*ranked_lists: list[dict]) -> list[dict]:
     """Reciprocal rank fusion: score = sum over lists of 1/(RRF_K + rank). No score
@@ -301,7 +245,7 @@ def _load_reranker(name: str):
 
 @lru_cache(maxsize=1)
 def default_retriever() -> Retriever:
-    return Retriever(default_embedder(), _load_reranker, connect_sync)
+    return Retriever(default_embedder(), _load_reranker, ChunkStore())
 
 
 def search(
