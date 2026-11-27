@@ -3,8 +3,8 @@ services/rag/ingest.py — RAG ingestion pipeline
 
 What it does:
     Reads PDF and TXT documents from a source directory, parses them with pymupdf,
-    splits them into ≤512-token chunks using a hybrid military-aware strategy, embeds
-    each chunk with nomic-embed-text-v1.5 (CPU), and upserts into the document_chunks
+    splits them into ≤512-token chunks (TOC-driven, paragraph fallback), embeds each
+    chunk with nomic-embed-text-v1.5 via embedding.py (CPU), and upserts into the document_chunks
     table in PostgreSQL via psycopg2 + pgvector. Idempotent: the unique index on
     (source_doc, content_hash) means re-runs skip already-ingested chunks.
 
@@ -14,10 +14,10 @@ Why it exists:
     This script is a manual batch job — it runs when the document set changes, not
     at query time.
 
-Why it lives in services/agents/ and not services/sync/:
-    The embedding model, pgvector schema, and document_chunks table are all agent-
-    side concerns. services/sync/ handles GovCloud data movement (Week 10). Putting
-    ingestion there would create a false dependency on the sync layer.
+Why it lives in services/rag/ and not services/sync/ or services/agents/:
+    Ingestion and retrieval are one capability that the agents, the eval and this CLI all
+    use, so it is its own package. services/sync/ handles GovCloud data movement (Week 10);
+    putting ingestion there would create a false dependency on the sync layer.
 
 Chunking strategy (chunker_version "toc-v1", see services/rag/chunking.py):
     1. PDFs with an embedded table of contents are chunked along the TOC: subsections
@@ -28,10 +28,8 @@ Chunking strategy (chunker_version "toc-v1", see services/rag/chunking.py):
     The embedded text is prefixed with "<doc> > <section path>" for retrieval; the stored
     `content` stays clean so agents see (and cite) the original text.
 
-Embedding prefix convention (nomic-embed-text-v1.5):
-    Passages ingested with "search_document: <text>" prefix.
-    Queries embedded with "search_query: <text>" prefix at retrieval time.
-    These prefixes are part of the model's training — omitting them degrades recall.
+Embedding text format (prefixes, breadcrumb, batching): see embedding.py. It is the single
+place that decides what text the model sees, for both ingestion and queries.
 
 Usage:
     python -m services.rag.ingest --source data/docs/
@@ -50,11 +48,11 @@ from pathlib import Path
 import fitz  # pymupdf
 import psycopg2
 import psycopg2.extensions
-from sentence_transformers import SentenceTransformer
 from transformers import AutoTokenizer
 
 from services.rag import chunking
 from services.rag.db import connect_sync
+from services.rag.embedding import PassageText, default_embedder
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -66,7 +64,6 @@ logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 512
 OVERLAP_TOKENS = 50
-EMBED_BATCH_SIZE = 64  # chunks per encode() call — balances throughput vs RAM
 
 # Qwen tokenizer: load from local weights if already downloaded, else fetch
 # the tokenizer config only from HuggingFace (~10MB, not the 4GB model weights).
@@ -79,19 +76,11 @@ MIN_TOC_ENTRIES = 5  # fewer valid bookmarks than this = no usable TOC -> paragr
 
 
 # ---------------------------------------------------------------------------
-# Lazy model singletons — loaded once, reused across all documents
+# Lazy tokenizer singleton — loaded once, reused across all documents
+# (the embedding model lives in embedding.py)
 # ---------------------------------------------------------------------------
 
-_embedder: SentenceTransformer | None = None
 _tokenizer = None
-
-
-def _get_embedder() -> SentenceTransformer:
-    global _embedder
-    if _embedder is None:
-        logger.info("Loading nomic-embed-text-v1.5 on CPU (one-time, ~270MB)...")
-        _embedder = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", device="cpu")
-    return _embedder
 
 
 def _get_tokenizer():
@@ -188,7 +177,7 @@ def _chunk_fallback(text: str) -> list[str]:
 
 def _chunk_doc(path: Path) -> list[dict]:
     """
-    Return chunk records: {"content", "embed_text", "metadata"} for one document.
+    Return chunk records: {"content", "metadata"} for one document.
     PDFs with a usable TOC use the structure-aware chunker; everything else falls back
     to paragraph/sentence splitting (no page metadata).
     """
@@ -205,7 +194,6 @@ def _chunk_doc(path: Path) -> list[dict]:
             logger.info(f"  headings located by text: {stats['headings_located']}/{stats['entries']}")
             return [{
                 "content": c.content,
-                "embed_text": f"{path.stem} > {c.section_path}\n{c.content}",
                 "metadata": {**base, "section_path": c.section_path, "section_level": c.section_level,
                              "page_start": c.page_start, "page_end": c.page_end,
                              "token_count": c.token_count},
@@ -215,7 +203,7 @@ def _chunk_doc(path: Path) -> list[dict]:
         text = path.read_text(encoding="utf-8", errors="replace")
 
     logger.info(f"  Paragraph fallback chunker → {path.name}")
-    return [{"content": c, "embed_text": c, "metadata": {**base, "token_count": _count_tokens(c)}}
+    return [{"content": c, "metadata": {**base, "token_count": _count_tokens(c)}}
             for c in _chunk_fallback(text)]
 
 
@@ -315,7 +303,7 @@ def ingest(source_dir: str, dry_run: bool = False, rebuild: bool = False) -> Non
 
     logger.info(f"Found {len(docs)} document(s) in {source_path}")
 
-    embedder = _get_embedder()
+    embedder = default_embedder()
     conn = None if dry_run else _connect_db()
 
     total_inserted = 0
@@ -332,15 +320,12 @@ def ingest(source_dir: str, dry_run: bool = False, rebuild: bool = False) -> Non
 
         logger.info(f"  {len(records)} chunks")
 
-        # Embed in batches with the passage prefix required by nomic-embed-text-v1.5.
-        # "search_document: " at ingestion time must pair with "search_query: " at
-        # retrieval time — the model was trained on this asymmetric prefix convention.
-        prefixed = [f"search_document: {r['embed_text']}" for r in records]
-        embeddings = []
-        for batch_start in range(0, len(prefixed), EMBED_BATCH_SIZE):
-            batch = prefixed[batch_start : batch_start + EMBED_BATCH_SIZE]
-            batch_vecs = embedder.encode(batch, show_progress_bar=False)
-            embeddings.extend(batch_vecs)
+        # embedding.py owns the text format (prefix + "<doc> > <section>" breadcrumb) and
+        # batching, so ingest and retrieval cannot drift apart.
+        embeddings = embedder.embed_passages([
+            PassageText(r["content"], r["metadata"].get("doc_title"), r["metadata"].get("section_path"))
+            for r in records
+        ])
 
         inserted, skipped = _upsert_chunks(conn, source_doc, records, embeddings, dry_run, rebuild)
         logger.info(f"  Inserted: {inserted} | Skipped (already exists): {skipped}")

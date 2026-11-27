@@ -43,7 +43,7 @@ def make_retriever(corpus):
     """Retriever wired to the fixture corpus; the reranker is a fake we can inspect."""
     def make(reranker=None, connect=connect_sync, embedder=None):
         reranker = reranker or FakeReranker(loves_jamming)
-        return Retriever(embedder or (lambda: FakeEmbedder(QUERIES)), lambda name: reranker, connect)
+        return Retriever(embedder or FakeEmbedder(QUERIES), lambda name: reranker, connect)
     return make
 
 
@@ -162,11 +162,12 @@ def test_database_failure_raises_retrieval_error(make_retriever):
 
 
 def test_embedder_failure_raises_retrieval_error(make_retriever):
-    def model_missing():
-        raise OSError("model files not found")
+    class ModelMissing:
+        def embed_query(self, query):
+            raise OSError("model files not found")
 
     with pytest.raises(RetrievalError, match="embedding"):
-        make_retriever(embedder=model_missing).search(WIND)
+        make_retriever(embedder=ModelMissing()).search(WIND)
 
 
 def test_reranker_failure_raises_retrieval_error(make_retriever):

@@ -36,6 +36,7 @@ from typing import Callable
 import psycopg2
 
 from services.rag.db import connect_sync
+from services.rag.embedding import default_embedder
 
 logger = logging.getLogger(__name__)
 
@@ -122,13 +123,14 @@ class Passage:
 
 class Retriever:
     """
-    get_embedder / get_reranker are callables so models load lazily on first use.
-    connect opens one fresh connection per query (see store.py plans: a pool is a Week 6
+    embedder is anything with embed_query(text) -> vector (embedding.Embedder in production).
+    get_reranker(name) returns a model with predict(pairs); it is a callable so models load
+    lazily on first use. connect opens one fresh connection per query (a pool is a Week 6
     follow-up; per-call is safe across LangGraph's thread pool and costs about 5ms).
     """
 
-    def __init__(self, get_embedder: Callable, get_reranker: Callable, connect: Callable):
-        self._get_embedder = get_embedder
+    def __init__(self, embedder, get_reranker: Callable, connect: Callable):
+        self._embedder = embedder
         self._get_reranker = get_reranker
         self._connect = connect
 
@@ -152,10 +154,9 @@ class Retriever:
     # -- stage 1a: vector ---------------------------------------------------
 
     def _vector_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        # "search_query: " prefix is required by nomic-embed-text-v1.5 at retrieval time;
-        # passages were ingested with "search_document: " (asymmetric training convention).
+        # The Embedder adds the "search_query: " prefix nomic needs (see embedding.py).
         try:
-            query_vec = self._get_embedder().encode(f"search_query: {query}")
+            query_vec = self._embedder.embed_query(query)
         except Exception as e:
             raise RetrievalError(f"embedding the query failed: {e}") from e
         where, wparams = _where(source_filter)
@@ -280,23 +281,11 @@ def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
 
 # ---------------------------------------------------------------------------
 # Production wiring: real models, loaded lazily once per process.
-# Both run on CPU: nomic-embed is 270MB, cross-encoder is 80MB. GPU would add ~350MB of
-# VRAM pressure on top of vLLM's 7.5GB budget; one query embed is <50ms on CPU.
-# (embedding.py will own the embedder in a later commit.)
+# The cross-encoder runs on CPU (80MB): GPU would add VRAM pressure on top of vLLM's 7.5GB
+# budget. The embedder lives in embedding.py.
 # ---------------------------------------------------------------------------
 
-_embedder = None  # SentenceTransformer, imported lazily so this module imports fast
-_rerankers: dict = {}  # model name -> CrossEncoder
-
-
-def _load_embedder():
-    global _embedder
-    if _embedder is None:
-        from sentence_transformers import SentenceTransformer
-
-        logger.info("Loading nomic-embed-text-v1.5 on CPU...")
-        _embedder = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", device="cpu")
-    return _embedder
+_rerankers: dict = {}  # model name -> CrossEncoder, imported lazily so this module imports fast
 
 
 def _load_reranker(name: str):
@@ -312,7 +301,7 @@ def _load_reranker(name: str):
 
 @lru_cache(maxsize=1)
 def default_retriever() -> Retriever:
-    return Retriever(_load_embedder, _load_reranker, connect_sync)
+    return Retriever(default_embedder(), _load_reranker, connect_sync)
 
 
 def search(

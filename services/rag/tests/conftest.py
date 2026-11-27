@@ -49,16 +49,15 @@ def _assert_test_db(url: str) -> None:
 
 
 class FakeEmbedder:
-    """encode(text) returns a vector we registered for that query. Unknown query = loud error."""
+    """embed_query(text) returns a vector we registered for that query. Unknown query = loud error."""
 
     def __init__(self, queries: dict):
         self.queries = queries
 
-    def encode(self, text: str):
-        key = text.removeprefix("search_query: ")
-        if key not in self.queries:
-            raise KeyError(f"FakeEmbedder has no vector for query {key!r}; register it in the test")
-        return self.queries[key]
+    def embed_query(self, query: str):
+        if query not in self.queries:
+            raise KeyError(f"FakeEmbedder has no vector for query {query!r}; register it in the test")
+        return self.queries[query]
 
 
 class FakeReranker:
