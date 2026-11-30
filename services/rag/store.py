@@ -10,6 +10,7 @@ What goes in / out:
     add_document(source_doc, [NewChunk], rebuild) -> (inserted, skipped)
     vector_search(query_vector, limit, source_prefix)  -> list[Hit], best match first
     keyword_search(terms, limit, source_prefix)        -> list[Hit], best match first
+    fingerprints(source_doc)                           -> versions stored for a document
 
 How it fails:
     Any database problem raises StoreError (callers decide what that means: retrieval turns
@@ -205,6 +206,22 @@ class ChunkStore:
             {"id": str(i), "content": c, "source": src, "metadata": md or {}, "cosine": None}
             for i, c, src, md in rows
         ]
+
+    def fingerprints(self, source_doc: str) -> list[dict]:
+        """
+        The distinct (source_hash, chunker_version, embedding_version) combinations stored for
+        one document. [] = never ingested. Exactly one entry = a uniform document. More than
+        one = a mix of old and new chunks. A value is None on rows written before it existed.
+        """
+        rows = self._fetch(
+            """
+            SELECT DISTINCT metadata->>'source_hash', metadata->>'chunker_version',
+                            metadata->>'embedding_version'
+            FROM document_chunks WHERE source_doc = %s
+            """,
+            [source_doc],
+        )
+        return [{"source_hash": h, "chunker_version": c, "embedding_version": e} for h, c, e in rows]
 
     def _fetch(self, sql: str, params: list) -> list[tuple]:
         try:

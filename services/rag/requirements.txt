@@ -9,3 +9,5 @@ pymupdf>=1.24.0
 pgvector>=0.3.0
 psycopg2-binary>=2.9.0
 transformers>=4.40.0
+# langchain-text-splitters: RecursiveCharacterTextSplitter (the only LangChain piece RAG uses)
+langchain-text-splitters>=0.3.0
