@@ -988,3 +988,21 @@ Six orderings, same 30-chunk pool (`evals/reports/rag_retrieval_bm25-recursive-v
 Under quote labels the reranker no longer improves hit@1 over plain vector (0.465 vs 0.465; it did by +0.046 under page labels); it still helps hit@3 (0.558 -> 0.698) and MRR (0.563 -> 0.595). hybrid_rerank vs rerank is still within one or two queries: the 2026-12-01 "do not enable hybrid" decision stands.
 *Limits:* one quote per gold entry, so an answer spread over several sentences is credited to whichever chunk holds the chosen one. The quotes were drafted by Claude from ranked page sentences and are pending a human relevance review (`evals/golden/QUOTE_REVIEW.md`). `evals/golden/parts/` (untracked source files) no longer match the golden file.
 *Revisit when:* the human review changes labels (rerun), the chunk size or overlap changes (re-run the reachability check; quotes over ~20 words can straddle two chunks), or the golden set grows.
+
+---
+
+**[2026-12-01] Retrieval improvement ideas to check (hypotheses from the quote-label eval, NOT decisions)**
+*Where retrieval fails (quote labels, vector + rerank, 43 answerable queries):* hit@5 0.744 overall. By type, recall@5 / hit@5: acronym 1.00 / 1.00, factoid 0.67 / 0.83, paraphrase 0.64 / 0.71, **multihop 0.33 / 0.60**. 11 queries miss entirely (see the report's Misses list). Hybrid and BM25 did not change this (2026-12-01 results above), so the cause is not keyword vs meaning.
+
+| # | Idea | What the misses suggest | How to test | Cost |
+|---|---|---|---|---|
+| 1 | **Multihop: split the query into sub-queries**, retrieve each, merge (RRF) | Multihop recall@5 is 0.33: one query embedding cannot land near two separate chunks (x-01, x-04, ac-11, ac-14, m300-10) | LLM rewrites a multi-part question into 2-3 searches; rerun eval, compare multihop recall@5 | An LLM call per query (latency on the edge node; Qwen is already local) |
+| 2 | **Wrong document ranked first**: restrict or boost by source | atp-06 and atp-11 top-1 came from a different document than the gold one (M300 manual / AC for ATP questions) | Classify the query's document first (or route by keywords), or add a document-level score; check whether gold doc is in top 30 pool but ranked low | A router, or a per-document first stage |
+| 3 | **Spec tables are one blob of numbers**: re-chunk tables (one row or one spec per chunk, or prepend the table header) | m300-02 (wind), m300-06 (payload): the answer is a row in a flattened table, whose chunk reads as numbers with no query words | Chunk tables separately, bump `CHUNKER_VERSION`, re-ingest, rerun eval | Chunker work; page-text extraction of tables is messy in pymupdf |
+| 4 | **Bigger reranker (mxbai)** | Rerank lifted hit@3 and MRR but not hit@1; a stronger reranker may fix ordering inside the pool | `--reranker mixedbread-ai/mxbai-rerank-base-v1` through the existing harness (earlier test on page labels: hit@5 0.884 vs 0.791) | About 6 s per query on CPU; undecided |
+| 5 | **Rewrite conversational queries** (HyDE or "restate as a document-style question") | ac-06, atp-05, atp-06 are scenario phrasing ("my coworker...", "we found a crashed quadcopter") far from manual wording | Generate a hypothetical answer or a keyword rewrite, embed that; rerun | An LLM call per query |
+| 6 | **Return more chunks to the agent, deduplicated** (k=8 with MRR-style diversity) | hit@10 is 0.814 vs hit@5 0.744: answers are often just outside the top 5 | Raise top_k in the tool; check faithfulness does not drop from extra context | More prompt tokens against the 8192 context |
+| 7 | **Grow and review the golden set first** | 43 queries: one query = 0.023, so most strategy gaps so far are within noise; quotes are model-drafted and unreviewed | Human review of `evals/golden/QUOTE_REVIEW.md`; add 30-50 queries, prioritising multihop | Labelling time; makes every other test trustworthy |
+
+*Suggested order:* 7 (cheap, makes everything else measurable), then 4 (one command), then 1 and 2 (biggest expected effect on multihop), then 3 and 5. Ideas 1, 2 and 5 add an LLM or router step to every search; weigh that against the edge-node latency budget before building.
+*Not expected to help:* more keyword work (BM25 tied or lost in every comparison), a different embedding model without first fixing the above (untested, large re-ingest cost).
