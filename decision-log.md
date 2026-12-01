@@ -970,3 +970,21 @@ Six orderings, same 30-chunk pool (`evals/reports/rag_retrieval_bm25-recursive-v
 
 *Read:* BM25 alone is much weaker than vector. Fused (no rerank) it edges vector (hit@5 0.837 vs 0.814; all 8 acronym queries hit), unlike the old `ts_rank_cd` hybrid that lost. After the cross-encoder the gain disappears: hybrid_rerank vs rerank is +1 query at hit@1, -1 at hit@5. The no-rerank columns diagnose the candidate stage only; production always reranks, so the decision rests on the reranked columns.
 *Decision:* do not enable hybrid. Production stays `vector` + rerank. Keep the BM25 code (cheap, tested). *Not tested:* mxbai reranker with hybrid, a larger golden set, a per-query-type switch (acronym-looking queries to hybrid). *Revisit when:* the golden set is larger or the reranker changes.
+
+---
+
+**[2026-12-01] Golden set relabeled by verbatim quote; a chunk is relevant only if it contains the quote**
+*Decision:* every answerable gold entry in `evals/golden/rag_golden.jsonl` now carries a `quote`: one verbatim sentence (8-30 words, mostly under 20) from its PDF page. `evals/metrics/quote_match.py` counts a retrieved chunk as relevant when at least 80% of the quote's 3-word runs appear in it. `rag_retrieval_eval.py` defaults to `--labels quote`; `--labels page` keeps the old page-overlap scoring. Supersedes the 2026-11-05 "label by page range" choice for scoring; the page fields stay in the file.
+*Why:* page labels counted any chunk on the right page as correct. At 256 tokens a page holds several chunks, so hit@k and precision@k were inflated. Quotes keep the property that made pages attractive (they survive any re-chunking, unlike chunk IDs) and add chunk precision. Of 73 quotes, 69 match exactly one chunk, 3 match two, 1 matches three, and none are unreachable.
+*Guards:* `validate_golden_quotes.py` checks each quote appears word for word on its gold pages and is the right length (tested to reject altered and wrong-page quotes). The eval header lists any quote no chunk contains.
+*Effect (same retrieval, same 43 queries):* page labels reproduce the earlier report exactly (refactor is behaviour-safe). Quote labels are stricter:
+
+| | rerank (vector) page -> quote | hybrid_rerank page -> quote |
+|---|---|---|
+| MRR | 0.680 -> 0.595 | 0.678 -> 0.593 |
+| hit@1 | 0.581 -> 0.465 | 0.605 -> 0.488 |
+| hit@5 | 0.791 -> 0.744 | 0.767 -> 0.721 |
+
+Under quote labels the reranker no longer improves hit@1 over plain vector (0.465 vs 0.465; it did by +0.046 under page labels); it still helps hit@3 (0.558 -> 0.698) and MRR (0.563 -> 0.595). hybrid_rerank vs rerank is still within one or two queries: the 2026-12-01 "do not enable hybrid" decision stands.
+*Limits:* one quote per gold entry, so an answer spread over several sentences is credited to whichever chunk holds the chosen one. The quotes were drafted by Claude from ranked page sentences and are pending a human relevance review (`evals/golden/QUOTE_REVIEW.md`). `evals/golden/parts/` (untracked source files) no longer match the golden file.
+*Revisit when:* the human review changes labels (rerun), the chunk size or overlap changes (re-run the reachability check; quotes over ~20 words can straddle two chunks), or the golden set grows.

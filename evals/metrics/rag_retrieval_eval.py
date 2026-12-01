@@ -28,8 +28,9 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from evals.metrics.chunk_locator import locate  # noqa: E402
+from evals.metrics.quote_match import Quote, quote_in_chunk  # noqa: E402
 from evals.metrics.retrieval_metrics import (  # noqa: E402
-    Span, hit_at_k, mrr, ndcg_at_k, precision_at_k, recall_at_k,
+    Span, hit_at_k, mrr, ndcg_at_k, overlaps, precision_at_k, recall_at_k,
 )
 from models.configs import mlflow_config as mcfg  # noqa: E402
 from services.rag import Passage, Pipeline, search  # noqa: E402
@@ -59,17 +60,38 @@ def to_span(chunk: Passage, cache: dict) -> Span:
     return Span(chunk.source, *loc) if loc else Span("<unlocated>", 0, 0)
 
 
-def score(retrieved: list[Span], gold: list[Span]) -> dict:
-    out = {"mrr": mrr(retrieved, gold)}
+def score(retrieved: list, gold: list, match=overlaps) -> dict:
+    out = {"mrr": mrr(retrieved, gold, match)}
     for k in KS:
-        out[f"recall_at_{k}"] = recall_at_k(retrieved, gold, k)
-        out[f"precision_at_{k}"] = precision_at_k(retrieved, gold, k)
-        out[f"hit_at_{k}"] = hit_at_k(retrieved, gold, k)
-        out[f"ndcg_at_{k}"] = ndcg_at_k(retrieved, gold, k)
+        out[f"recall_at_{k}"] = recall_at_k(retrieved, gold, k, match)
+        out[f"precision_at_{k}"] = precision_at_k(retrieved, gold, k, match)
+        out[f"hit_at_{k}"] = hit_at_k(retrieved, gold, k, match)
+        out[f"ndcg_at_{k}"] = ndcg_at_k(retrieved, gold, k, match)
     return out
 
 
-def evaluate(rows: list[dict], reranker: str | None = None) -> tuple[list[dict], dict]:
+def gold_for(row: dict, labels: str) -> tuple[list, object]:
+    """(gold items, match function). quote: a chunk is relevant if it CONTAINS the gold quote.
+    page: a chunk is relevant if it shares a PAGE with the gold span (the older, looser label)."""
+    if labels == "page":
+        return [Span(g["doc"], g["page_start"], g["page_end"], g["grade"]) for g in row["relevant"]], overlaps
+    missing = [i for i, g in enumerate(row["relevant"]) if not g.get("quote")]
+    if missing:
+        raise SystemExit(f"{row['id']}: gold entries {missing} have no quote; run validate_golden_quotes "
+                         "or use --labels page")
+    return [Quote(g["quote"], g["grade"]) for g in row["relevant"]], quote_in_chunk
+
+
+def unreachable_quotes(rows: list[dict]) -> list[str]:
+    """Gold quotes that NO chunk in the corpus contains. Such a label can never be scored as a hit,
+    whatever the retriever does (chunk boundary, PDF re-extracted differently, doc not ingested)."""
+    from services.rag.store import ChunkStore
+    texts = [c["content"] for c in ChunkStore().all_chunks()]
+    return [f"{r['id']}[{i}]" for r in rows if r["answerable"] for i, g in enumerate(r["relevant"])
+            if g.get("quote") and not any(quote_in_chunk(t, Quote(g["quote"])) for t in texts)]
+
+
+def evaluate(rows: list[dict], reranker: str | None = None, labels: str = "quote") -> tuple[list[dict], dict]:
     cache: dict = {}
     per_query, unlocated = [], 0
     for r in rows:
@@ -82,15 +104,16 @@ def evaluate(rows: list[dict], reranker: str | None = None) -> tuple[list[dict],
         ranked = run("vector", True)
         pipes = {"vector": run("vector", False), "bm25": run("bm25", False), "hybrid": run("hybrid", False),
                  "rerank": ranked, "bm25_rerank": run("bm25", True), "hybrid_rerank": run("hybrid", True)}
-        gold = [Span(g["doc"], g["page_start"], g["page_end"], g["grade"]) for g in r["relevant"]]
+        gold, match = gold_for(r, labels)
         rec = {"id": r["id"], "type": r["type"], "answerable": r["answerable"], "query": r["query"],
                "top_rerank_score": ranked[0].score if ranked else None}
         for name, chunks in pipes.items():
             spans = [to_span(c, cache) for c in chunks]
             unlocated += sum(s.doc == "<unlocated>" for s in spans) if name == "rerank" else 0
-            rec[name] = score(spans, gold) if gold else {}
-            first = next((i + 1 for i, s in enumerate(spans) if any(s.doc == g.doc and s.page_start <= g.page_end
-                          and g.page_start <= s.page_end for g in gold)), None)
+            # what the matcher sees: chunk text for quote labels, the located page span for page labels
+            seen = [c.content for c in chunks] if labels == "quote" else spans
+            rec[name] = score(seen, gold, match) if gold else {}
+            first = next((i + 1 for i, x in enumerate(seen) if any(match(x, g) for g in gold)), None)
             rec[f"{name}_first_hit_rank"] = first
             rec[f"{name}_top1"] = f"{spans[0].doc}:{spans[0].page_start}-{spans[0].page_end}" if spans else ""
         per_query.append(rec)
@@ -120,12 +143,13 @@ def cutoff_table(per_query: list[dict]) -> list[tuple]:
     return [(c, sum(s >= c for s in ans), len(ans), sum(s >= c for s in una), len(una)) for c in CUTOFFS]
 
 
-def write_report(label, sha, per_query, agg, extra, out_dir: Path) -> tuple[Path, Path]:
+def write_report(label, sha, per_query, agg, extra, out_dir: Path, labels: str = "quote") -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     n_ans = sum(q["answerable"] for q in per_query)
     md = [f"# RAG retrieval eval — `{label}`", "",
-          f"golden set `{sha}` · {len(per_query)} queries ({n_ans} answerable) · fetch_k={FETCH_K} · "
-          f"unlocated rerank slots={extra['unlocated_rerank_slots']}", "",
+          f"golden set `{sha}` · labels=**{labels}** · {len(per_query)} queries ({n_ans} answerable) · "
+          f"fetch_k={FETCH_K} · unlocated rerank slots={extra['unlocated_rerank_slots']}",
+          f"gold quotes no chunk contains (unreachable): {extra.get('unreachable') or 'none'}", "",
           "## Aggregate (answerable queries only)", "",
           "| metric | " + " | ".join(PIPES) + " |", "|---|" + "---|" * len(PIPES)]
     for m in ["mrr"] + [f"{x}_at_{k}" for k in KS for x in ("recall", "hit", "ndcg", "precision")]:
@@ -139,7 +163,7 @@ def write_report(label, sha, per_query, agg, extra, out_dir: Path) -> tuple[Path
     md += ["", "## Top rerank score: answerable vs unanswerable (for the score cutoff)", "",
            "| cutoff | answerable kept | unanswerable kept (false answers) |", "|---|---|---|"]
     md += [f"| >= {c} | {a}/{na} | {u}/{nu} |" for c, a, na, u, nu in cutoff_table(per_query)]
-    md += ["", "## Misses (rerank, answerable, no gold page in top 5)", ""]
+    md += ["", f"## Misses (rerank, answerable, no gold {labels} match in top 5)", ""]
     md += [f"- `{q['id']}` ({q['type']}) top1={q['rerank_top1']} — {q['query']}"
            for q in per_query if q["answerable"] and q["rerank"]["hit_at_5"] == 0.0]
     report = out_dir / f"rag_retrieval_{label}.md"
@@ -156,14 +180,14 @@ def write_report(label, sha, per_query, agg, extra, out_dir: Path) -> tuple[Path
     return report, csv_path
 
 
-def log_mlflow(label, sha, agg, report: Path, csv_path: Path, reranker: str) -> None:
+def log_mlflow(label, sha, agg, report: Path, csv_path: Path, reranker: str, labels: str = "quote") -> None:
     import mlflow
     mlflow.set_tracking_uri(mcfg.TRACKING_URI)
     mlflow.set_experiment(mcfg.EXPERIMENT_RAG)
     with mlflow.start_run(run_name=label):
         mlflow.log_params({"chunker_version": label, "fetch_k": FETCH_K, "golden_sha": sha,
                            "embed_model": "nomic-embed-text-v1.5", "tsconfig": "simple", "rrf_k": 60,
-                           "reranker": reranker})
+                           "reranker": reranker, "gold_labels": labels})
         mlflow.log_metrics({k: round(v, 4) for k, v in agg.items()})
         mlflow.set_tag(mcfg.TAG_STAGE, "development")
         mlflow.log_artifact(str(report))
@@ -174,6 +198,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", required=True, help="chunker/config version, e.g. baseline-regex-v0")
     ap.add_argument("--golden", default=str(ROOT / "evals" / "golden" / "rag_golden.jsonl"))
+    ap.add_argument("--labels", choices=("quote", "page"), default="quote",
+                    help="quote = chunk must contain the gold sentence (default); page = chunk on the gold page")
     ap.add_argument("--no-mlflow", action="store_true")
     ap.add_argument("--reranker", default=None, help="cross-encoder model name (default: tools.DEFAULT_RERANKER)")
     args = ap.parse_args()
@@ -181,13 +207,14 @@ if __name__ == "__main__":
     rows, sha = load_golden(Path(args.golden))
     from services.rag import DEFAULT_RERANKER
     reranker = args.reranker or DEFAULT_RERANKER
-    per_query, extra = evaluate(rows, reranker)
+    per_query, extra = evaluate(rows, reranker, args.labels)
+    extra["unreachable"] = unreachable_quotes(rows) if args.labels == "quote" else []
     agg = aggregate(per_query)
-    report, csv_path = write_report(args.label, sha, per_query, agg, extra, ROOT / "evals" / "reports")
+    report, csv_path = write_report(args.label, sha, per_query, agg, extra, ROOT / "evals" / "reports", args.labels)
     print(report.read_text(encoding="utf-8"))
     if not args.no_mlflow:
         try:
-            log_mlflow(args.label, sha, agg, report, csv_path, reranker)
+            log_mlflow(args.label, sha, agg, report, csv_path, reranker, args.labels)
             print(f"MLflow: logged to {mcfg.TRACKING_URI} experiment '{mcfg.EXPERIMENT_RAG}'")
         except Exception as e:  # report files are the source of truth; MLflow is best-effort
             print(f"MLflow logging FAILED ({type(e).__name__}: {e}) — report/CSV were still written")
