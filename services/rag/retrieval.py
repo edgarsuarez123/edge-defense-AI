@@ -3,7 +3,7 @@ services/rag/retrieval.py — query -> ranked, cited passages.
 
 What it does:
     One front door, search(), runs the whole retrieval pipeline: embed the query, fetch
-    candidates (vector, or vector + keyword fused with RRF), optionally rerank with a
+    candidates (vector, or vector + keyword fused with RRF; see hybrid.py), optionally rerank with a
     cross-encoder, and return the top_k passages with everything needed to cite them.
 
 What goes in / out:
@@ -19,7 +19,7 @@ How it fails:
 Why one module instead of five functions:
     The agent tool and the eval harness used to assemble the stages themselves, so what the
     eval scored could drift from what agents got. Now both cross this one interface; vector,
-    keyword, RRF, rerank and the SQL are private.
+    rerank and the SQL are private, and the keyword leg + RRF live in hybrid.py.
 
 Dependencies are handed in (Retriever.__init__), not created inside, so tests build a
 Retriever with a fake embedder/reranker and a test database. `search()` uses the production
@@ -28,25 +28,18 @@ instance, built lazily so importing this module loads no models.
 
 import logging
 import os
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
+from services.rag import hybrid
 from services.rag.embedding import default_embedder
 from services.rag.store import ChunkStore, StoreError
 
 logger = logging.getLogger(__name__)
 
-RRF_K = 60  # standard reciprocal-rank-fusion damping constant
 # Overridable so the eval can compare cross-encoders without code edits.
 DEFAULT_RERANKER = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-
-_STOPWORDS = frozenset(
-    "a an and are as at be but by can do does for from has have how i if in is it its "
-    "my of on or our so than that the their then there these they this to up was we "
-    "what when where which who why will with you your".split()
-)
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +136,7 @@ class Retriever:
 
         hits = self._vector_hits(query, pool, source_filter)
         if pipeline.candidates == "hybrid":
-            hits = _rrf(hits, self._keyword_hits(query, pool, source_filter))[:pool]
+            hits = hybrid.rrf(hits, self._keyword_hits(query, pool, source_filter))[:pool]
         if pipeline.rerank:
             hits = self._rerank(query, hits, pipeline.reranker)
         return [_to_passage(h, pipeline) for h in hits[:top_k]]
@@ -164,17 +157,8 @@ class Retriever:
     # -- stage 1b: keyword --------------------------------------------------
 
     def _keyword_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        """
-        OR of the query's non-stopword terms against the full-text index (the store runs it).
-        Caveat: ts_rank_cd has no IDF, so rare terms are not weighted above common ones;
-        fusion + the cross-encoder compensate. Revisit with real BM25 if the eval says so.
-        """
-        terms = [
-            t for t in dict.fromkeys(re.findall(r"[a-z0-9]+", query.lower()))
-            if t not in _STOPWORDS and (len(t) > 1 or t.isdigit())
-        ]
         try:
-            return self._store.keyword_search(terms, fetch_k, source_filter)
+            return hybrid.keyword_hits(self._store, query, fetch_k, source_filter)
         except StoreError as e:
             raise RetrievalError(str(e)) from e
 
@@ -197,19 +181,6 @@ class Retriever:
 # ---------------------------------------------------------------------------
 # Private helpers (pure)
 # ---------------------------------------------------------------------------
-
-def _rrf(*ranked_lists: list[dict]) -> list[dict]:
-    """Reciprocal rank fusion: score = sum over lists of 1/(RRF_K + rank). No score
-    normalization needed, which is why it suits mixing cosine similarity with ts_rank."""
-    fused: dict[str, dict] = {}
-    for lst in ranked_lists:
-        for rank, c in enumerate(lst, start=1):
-            entry = fused.setdefault(c["id"], {**c, "rrf": 0.0})
-            entry["rrf"] += 1.0 / (RRF_K + rank)
-            if entry.get("cosine") is None and c.get("cosine") is not None:
-                entry["cosine"] = c["cosine"]
-    return sorted(fused.values(), key=lambda c: c["rrf"], reverse=True)
-
 
 def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
     if pipeline.rerank:
