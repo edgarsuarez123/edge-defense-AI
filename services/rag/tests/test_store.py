@@ -52,6 +52,32 @@ def test_rebuild_replaces_the_documents_chunks_and_leaves_other_documents_alone(
     assert count(store, "other.pdf") == 2
 
 
+def stamped(n, **versions):
+    meta = {"source_hash": "h1", "chunker_version": "c1", "embedding_version": "e1", **versions}
+    return [NewChunk(f"chunk {i}", vec(weather=1.0), dict(meta)) for i in range(n)]
+
+
+def test_fingerprints_is_empty_for_a_document_never_ingested(empty_table):
+    assert ChunkStore().fingerprints("missing.pdf") == []
+
+
+def test_fingerprints_reports_one_entry_for_a_uniform_document(empty_table):
+    store = ChunkStore()
+    store.add_document("doc.pdf", stamped(3))
+    assert store.fingerprints("doc.pdf") == [
+        {"source_hash": "h1", "chunker_version": "c1", "embedding_version": "e1"}]
+
+
+def test_fingerprints_reports_every_version_in_a_mixed_document(empty_table):
+    store = ChunkStore()
+    store.add_document("doc.pdf", stamped(2))
+    store.add_document("doc.pdf", [NewChunk("newer chunk", vec(weather=1.0),
+                                            {"source_hash": "h2", "chunker_version": "c1"})])
+    found = store.fingerprints("doc.pdf")
+    assert len(found) == 2
+    assert {"source_hash": "h2", "chunker_version": "c1", "embedding_version": None} in found
+
+
 def test_a_failed_rebuild_rolls_back_and_keeps_the_old_chunks(empty_table):
     store = ChunkStore()
     store.add_document("doc.pdf", chunks(3, "old"))

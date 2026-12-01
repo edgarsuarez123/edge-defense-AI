@@ -1,11 +1,11 @@
 """
 services/rag/tests/test_embedding.py — the text sent to the model is the contract.
 
-A changed prefix or breadcrumb silently invalidates every stored vector, so these tests pin
+A changed prefix or text format silently invalidates every stored vector, so these tests pin
 the exact strings. They use a fake model; nothing is downloaded or loaded.
 """
 
-from services.rag.embedding import Embedder, PassageText, passage_input, query_input
+from services.rag.embedding import EMBEDDING_VERSION, Embedder, passage_input, query_input
 
 
 class FakeModel:
@@ -25,17 +25,16 @@ def test_query_gets_the_search_query_prefix():
     assert query_input("wind limit") == "search_query: wind limit"
 
 
-def test_passage_with_a_section_gets_prefix_and_breadcrumb():
-    p = PassageText("Pilots must keep the aircraft in sight.", "AC_107-2A", "Chapter 3 > Visual line of sight")
-    assert passage_input(p) == (
-        "search_document: AC_107-2A > Chapter 3 > Visual line of sight\n"
-        "Pilots must keep the aircraft in sight."
+def test_passage_is_the_prefix_plus_its_text_and_nothing_else():
+    assert passage_input("Pilots must keep the aircraft in sight.") == (
+        "search_document: Pilots must keep the aircraft in sight."
     )
 
 
-def test_passage_without_a_section_is_embedded_as_plain_content():
-    # The paragraph-fallback chunker has no section path; it was never given a breadcrumb.
-    assert passage_input(PassageText("Just text.", doc_title="notes")) == "search_document: Just text."
+def test_embedding_version_names_the_model_and_the_text_format():
+    # If you change passage_input() or MODEL_NAME, this must change too; ingest uses it to
+    # find documents whose stored vectors are stale.
+    assert EMBEDDING_VERSION == "nomic-embed-text-v1.5/plain-v1"
 
 
 def test_embed_query_sends_the_prefixed_text_to_the_model():
@@ -46,7 +45,7 @@ def test_embed_query_sends_the_prefixed_text_to_the_model():
 
 def test_embed_passages_keeps_order_and_batches():
     model = FakeModel()
-    passages = [PassageText(f"chunk {i}") for i in range(5)]
+    passages = [f"chunk {i}" for i in range(5)]
     vectors = Embedder(lambda: model).embed_passages(passages, batch_size=2)
 
     assert [len(batch) for batch in model.calls] == [2, 2, 1]  # 5 passages, batches of 2
@@ -69,5 +68,5 @@ def test_model_is_loaded_once_and_reused():
 
     e = Embedder(loader)
     e.embed_query("a")
-    e.embed_passages([PassageText("b")])
+    e.embed_passages(["b"])
     assert len(loads) == 1

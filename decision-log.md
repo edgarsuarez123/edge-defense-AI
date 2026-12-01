@@ -894,3 +894,48 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 *Verification:* new ingest code run end-to-end on the three real PDFs into a scratch database, compared row by row with the real corpus (content, hash, metadata, embeddings); full eval through the new store compared with the pre-refactor baseline.
 
 *Not changed:* connection per call stays (see the 2026-11-27 connection entry); a psycopg 3 pool will be a change local to this one file.
+
+---
+
+**[2026-11-30] Chunking: one LangChain recursive splitter at 256/25 tokens replaces the TOC and paragraph tiers; every document carries a stamp**
+`chunking.chunk()` now joins a document's pages with `"\n"`, splits with `langchain-text-splitters` `RecursiveCharacterTextSplitter` (separators `["\n\n", "\n", ". ", " ", ""]`, `keep_separator="end"`), and maps each chunk to its page span. `chunker_version` is `recursive-v1`. The hand-written TOC chunker (`toc-v1`, ~300 lines) and the paragraph tier are deleted. Only the splitter package is used from LangChain: the vector store and retriever wrappers were not adopted (the `document_chunks` schema, nomic prefixes, reranker and `RetrievalError` behaviour would all still be ours, so they would replace SQL with different SQL, not remove decisions).
+
+| Option (same golden set, 43 answerable queries, rerank pipeline) | hit@1 | hit@5 | MRR | Section path kept? |
+|---|---|---|---|---|
+| toc-v1, 512 cap (old) | 22 | 34 | 0.637 | yes |
+| recursive 512/50 | 22 | 33 | 0.617 | no |
+| recursive 460/50 | 23 | 34 | 0.635 | no |
+| **recursive 256/25 (chosen)** | **25** | 34 | **0.680** | no |
+
+*Supersedes:* `architecture-design.md` §6.2 ("semantic-first, section boundaries, 512 cap"). Revisited because measured retrieval is equal or better without section logic, and the logic was the largest and least testable piece of the RAG package. Vector-only numbers: hit@5 36 (toc-v1) vs 35 (256); 256 loses vector hit@3 (30 vs 32). With n=43 one query is 2.3 points, so differences of 1-3 queries are within noise. The consistent trend (256 >= 460 >= 512) is the evidence, not any single cell.
+
+*What is lost:* `section_path` / `section_level` (the tool still returns `section_path`, now `null`) and the `"<doc> > <section>"` breadcrumb on embedded text. Citations keep document (`source`), `page_start`/`page_end` and `citation_key`. `.txt` files have no page numbers (`None`, deliberately: a made-up "page 1" is a false citation).
+
+*Details that are easy to get wrong:*
+- **Size ruler is the nomic tokenizer, not Qwen.** Measured on all 418 old chunks: nomic and the MiniLM reranker tokenizer give identical counts; Qwen counted ~13% higher on average. The reranker's 512-token limit is shared with the query, so 512-token chunks can be cut (7% of old chunks were within 40 tokens of it). 256 removes that risk.
+- **Page numbers do not use `add_start_index`.** LangChain computes the search offset as `index + previous_chunk_len - chunk_overlap` (base.py), mixing characters with an overlap measured in tokens, so it can miss the true start. We locate each chunk with `text.find(chunk, previous_start + 1)` and log a warning on a miss.
+- **Page break glue is `"\n"`.** Page breaks rank as line breaks, below paragraph breaks. A chunk crosses a page only when its pieces fit together; a page larger than the cap is split inside itself and never merges with the next page's start.
+- **`chunk_overlap` follows `length_function`**, i.e. tokens here, despite LangChain's docstring saying characters.
+
+*Stamp and re-ingest:* every chunk stores `source_hash` (file SHA-256, 16 hex), `chunker_version` and `embedding_version` (`nomic-embed-text-v1.5/plain-v1`; the format tag is bumped by hand when `passage_input()` changes, because the model name alone cannot tell formats apart). `ingest` skips a document before chunking or embedding when `store.fingerprints()` returns exactly one combination equal to today's; otherwise (new, edited, changed chunker/embedder, mixed or unstamped rows) it replaces all of that document's chunks in one transaction, so stale rows cannot survive beside new ones. `--rebuild` now means "force every document". Easy to reverse: constants in `chunking.py` and `embedding.py`; changing them re-ingests automatically once the version string changes.
+
+*Not measured:* answer quality (faithfulness) with 256-token chunks (less context per chunk); the interaction with the mxbai reranker; sizes between or below the three tested.
+*Revisit when:* the faithfulness eval exists and shows answers lacking context (raise `MAX_TOKENS`), a use case needs section-level citations, or the corpus gains documents with strong structure the splitter handles badly.
+
+---
+
+**[2026-11-30] Faithfulness eval: local-Qwen claim checker built; result inconclusive; the fix is deferred, not skipped**
+`evals/metrics/rag_faithfulness.py` retrieves the top 5 passages (normal `search`), has the local Qwen2.5-7B answer from them only, splits the answer into claims, and judges each claim against the passages. It also calibrates the judge by scoring one claim per question against another question's passages (always the wrong answer). It is a hand-written equivalent, not the Ragas metric the CI gate names (`>= 0.85`), and it is not wired into CI.
+
+| (43 answerable queries, same retrieval and answerer) | toc-v1 | recursive-256 |
+|---|---|---|
+| Questions scored | 14 | 15 |
+| Mean faithfulness per question | 0.887 | 0.839 |
+| Claims supported | 35/40 | 37/46 |
+| Refused on answerable | 16 | 16 |
+| Judge false positives on mismatched passages | 0/14 | 1/15 |
+
+*Decision:* accept this as "no evidence that 256-token chunks hurt answers, and not proof that they don't", and merge `recursive-v1` on the retrieval evidence (rerank hit@1 25 vs 22, MRR 0.680 vs 0.637). The 5-point faithfulness gap is 1-2 questions' worth; on the 6 questions scored in both corpora the means are 0.82 vs 0.83.
+*Why inconclusive:* about 30% of answered questions (12-13 per corpus) produce no scorable claims, so each score rests on 14-15 questions. Two bugs found and fixed on the way: a refusal rule that dropped the claims of answers ending with "Not in the provided documents", and a claim parser that discarded the nested `[["claim"], ...]` form Qwen often returns.
+*Deferred fix (the option not taken now):* (1) constrain claim extraction (vLLM structured output, or one claim per line) until 35+ questions per corpus are scorable, then rerun both corpora; (2) stop penalizing claims that only restate the question's premise (e.g. `ac-01` "repair cost is $800"); (3) test the judge on near-miss claims, not just unrelated passages (the current calibration only proves it catches blatant errors); (4) when an API key exists, add a stronger judge (Claude) beside the local one.
+*Revisit when:* before the CI faithfulness gate is turned on, before Week 5 agent prompts are tuned against retrieved context, or if agent answers start lacking context (then raise `MAX_TOKENS`, bump `CHUNKER_VERSION`).
