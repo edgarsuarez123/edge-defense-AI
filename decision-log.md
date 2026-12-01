@@ -921,3 +921,21 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 
 *Not measured:* answer quality (faithfulness) with 256-token chunks (less context per chunk); the interaction with the mxbai reranker; sizes between or below the three tested.
 *Revisit when:* the faithfulness eval exists and shows answers lacking context (raise `MAX_TOKENS`), a use case needs section-level citations, or the corpus gains documents with strong structure the splitter handles badly.
+
+---
+
+**[2026-11-30] Faithfulness eval: local-Qwen claim checker built; result inconclusive; the fix is deferred, not skipped**
+`evals/metrics/rag_faithfulness.py` retrieves the top 5 passages (normal `search`), has the local Qwen2.5-7B answer from them only, splits the answer into claims, and judges each claim against the passages. It also calibrates the judge by scoring one claim per question against another question's passages (always the wrong answer). It is a hand-written equivalent, not the Ragas metric the CI gate names (`>= 0.85`), and it is not wired into CI.
+
+| (43 answerable queries, same retrieval and answerer) | toc-v1 | recursive-256 |
+|---|---|---|
+| Questions scored | 14 | 15 |
+| Mean faithfulness per question | 0.887 | 0.839 |
+| Claims supported | 35/40 | 37/46 |
+| Refused on answerable | 16 | 16 |
+| Judge false positives on mismatched passages | 0/14 | 1/15 |
+
+*Decision:* accept this as "no evidence that 256-token chunks hurt answers, and not proof that they don't", and merge `recursive-v1` on the retrieval evidence (rerank hit@1 25 vs 22, MRR 0.680 vs 0.637). The 5-point faithfulness gap is 1-2 questions' worth; on the 6 questions scored in both corpora the means are 0.82 vs 0.83.
+*Why inconclusive:* about 30% of answered questions (12-13 per corpus) produce no scorable claims, so each score rests on 14-15 questions. Two bugs found and fixed on the way: a refusal rule that dropped the claims of answers ending with "Not in the provided documents", and a claim parser that discarded the nested `[["claim"], ...]` form Qwen often returns.
+*Deferred fix (the option not taken now):* (1) constrain claim extraction (vLLM structured output, or one claim per line) until 35+ questions per corpus are scorable, then rerun both corpora; (2) stop penalizing claims that only restate the question's premise (e.g. `ac-01` "repair cost is $800"); (3) test the judge on near-miss claims, not just unrelated passages (the current calibration only proves it catches blatant errors); (4) when an API key exists, add a stronger judge (Claude) beside the local one.
+*Revisit when:* before the CI faithfulness gate is turned on, before Week 5 agent prompts are tuned against retrieved context, or if agent answers start lacking context (then raise `MAX_TOKENS`, bump `CHUNKER_VERSION`).
