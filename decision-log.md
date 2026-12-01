@@ -958,3 +958,15 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 *Left in place:* the `content_tsv` column and GIN index from migration 0002 are now unused. Dropping them needs a migration; deferred.
 *Alternatives considered:* `langchain` `BM25Retriever` / `EnsembleRetriever` (adds a dependency and its own retriever types for ~10 lines of RRF we own; it wraps the same `rank_bm25`); ParadeDB `pg_search` (new extension to justify on an edge node); keep Postgres FTS (known IDF weakness).
 *Revisit when:* the hybrid eval on recursive-v1 shows BM25 helps (turn hybrid on) or not (remove `rank_bm25` and the BM25 leg).
+
+**[2026-12-01] BM25 hybrid eval result (recursive-v1 256, 43 answerable queries): no ship signal; hybrid stays default OFF**
+Six orderings, same 30-chunk pool (`evals/reports/rag_retrieval_bm25-recursive-v1-256.md`). One query = 0.023 of hit rate, so differences under ~0.05 are noise.
+
+| | vector | bm25 | hybrid | rerank (vector) | bm25_rerank | hybrid_rerank |
+|---|---|---|---|---|---|---|
+| MRR | 0.647 | 0.436 | 0.659 | 0.680 | 0.650 | 0.678 |
+| hit@1 | 0.535 | 0.326 | 0.535 | 0.581 | 0.558 | 0.605 |
+| hit@5 | 0.814 | 0.581 | 0.837 | 0.791 | 0.767 | 0.767 |
+
+*Read:* BM25 alone is much weaker than vector. Fused (no rerank) it edges vector (hit@5 0.837 vs 0.814; all 8 acronym queries hit), unlike the old `ts_rank_cd` hybrid that lost. After the cross-encoder the gain disappears: hybrid_rerank vs rerank is +1 query at hit@1, -1 at hit@5. The no-rerank columns diagnose the candidate stage only; production always reranks, so the decision rests on the reranked columns.
+*Decision:* do not enable hybrid. Production stays `vector` + rerank. Keep the BM25 code (cheap, tested). *Not tested:* mxbai reranker with hybrid, a larger golden set, a per-query-type switch (acronym-looking queries to hybrid). *Revisit when:* the golden set is larger or the reranker changes.

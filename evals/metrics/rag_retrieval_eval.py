@@ -2,9 +2,9 @@
 evals/metrics/rag_retrieval_eval.py — score retrieval against the golden set.
 
 For every golden query it runs the real retrieval stages from services/rag/retrieval.py
-and scores two orderings of the same candidate pool:
-    vector  = pgvector HNSW cosine order (what you'd get with no re-ranker)
-    rerank  = cross-encoder order (what search_knowledge_base returns)
+and scores six orderings: three candidate sources (vector, bm25, hybrid = both fused by RRF),
+each with and without the cross-encoder (see PIPES). `rerank` = vector pool + cross-encoder,
+which is what search_knowledge_base returns today.
 Chunks are mapped to pages (stored metadata if present, else chunk_locator) and scored
 by page-span overlap with the gold labels (see retrieval_metrics.py).
 
@@ -38,8 +38,11 @@ logger = logging.getLogger("rag_eval")
 KS = (1, 3, 5, 10)
 FETCH_K = 30  # candidate pool for both orderings (production uses top_k*3 = 15 at k=5)
 CUTOFFS = (-4, -3, -2, -1, 0, 1, 2, 3)
-# vector = HNSW order; hybrid = vector+BM25 RRF order; *rerank = cross-encoder over that pool
-PIPES = ("vector", "hybrid", "rerank", "hybrid_rerank")
+# vector / bm25 / hybrid = candidate order with NO reranker (diagnoses the candidate stage only).
+# rerank = vector pool + cross-encoder (the old name, kept so past reports compare);
+# bm25_rerank, hybrid_rerank = same cross-encoder over the BM25 / hybrid pool. Production
+# returns the reranked orderings, so ship decisions rest on those three.
+PIPES = ("vector", "bm25", "hybrid", "rerank", "bm25_rerank", "hybrid_rerank")
 
 
 def load_golden(path: Path) -> tuple[list[dict], str]:
@@ -70,15 +73,15 @@ def evaluate(rows: list[dict], reranker: str | None = None) -> tuple[list[dict],
     cache: dict = {}
     per_query, unlocated = [], 0
     for r in rows:
-        # Same four orderings as before, now each one a single call through the retrieval
+        # Six orderings (3 candidate sources x with/without rerank), each one a single call through the retrieval
         # interface, with the candidate pool pinned to FETCH_K so they stay comparable.
         def run(candidates: str, rerank: bool) -> list[Passage]:
             return search(r["query"], top_k=max(KS), pipeline=Pipeline(
                 candidates=candidates, rerank=rerank, fetch_k=FETCH_K, reranker=reranker))
 
         ranked = run("vector", True)
-        pipes = {"vector": run("vector", False), "hybrid": run("hybrid", False),
-                 "rerank": ranked, "hybrid_rerank": run("hybrid", True)}
+        pipes = {"vector": run("vector", False), "bm25": run("bm25", False), "hybrid": run("hybrid", False),
+                 "rerank": ranked, "bm25_rerank": run("bm25", True), "hybrid_rerank": run("hybrid", True)}
         gold = [Span(g["doc"], g["page_start"], g["page_end"], g["grade"]) for g in r["relevant"]]
         rec = {"id": r["id"], "type": r["type"], "answerable": r["answerable"], "query": r["query"],
                "top_rerank_score": ranked[0].score if ranked else None}

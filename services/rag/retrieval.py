@@ -3,7 +3,7 @@ services/rag/retrieval.py — query -> ranked, cited passages.
 
 What it does:
     One front door, search(), runs the whole retrieval pipeline: embed the query, fetch
-    candidates (vector, or vector + BM25 fused with RRF; the two searches are in hybrid.py), optionally rerank with a
+    candidates (vector, BM25, or both fused with RRF; the searches are in hybrid.py), optionally rerank with a
     cross-encoder, and return the top_k passages with everything needed to cite them.
 
 What goes in / out:
@@ -57,7 +57,7 @@ class Pipeline:
     Which stages run. Production agents use the default; the eval varies it.
     Not exposed to the LLM — the model cannot choose its own retrieval mode.
 
-    candidates       "vector" (pgvector HNSW) or "hybrid" (vector + BM25, fused by RRF)
+    candidates       "vector" (pgvector HNSW), "bm25" (keyword only) or "hybrid" (both, fused by RRF)
     rerank           run the cross-encoder over the candidate pool
     fetch_multiplier candidate pool = top_k * this (3x over-fetch gives the reranker room)
     fetch_k          fixed pool size; overrides the multiplier (the eval uses 30 everywhere)
@@ -70,7 +70,7 @@ class Pipeline:
     reranker: str | None = None
 
     def __post_init__(self):
-        if self.candidates not in ("vector", "hybrid"):
+        if self.candidates not in ("vector", "bm25", "hybrid"):
             raise ValueError(f"unknown retrieval mode: {self.candidates!r}")
 
 
@@ -80,7 +80,7 @@ class Passage:
     One retrieved chunk, ready to cite.
 
     score         ordering score of the LAST stage that ran: reranker score if reranked,
-                  else RRF score (hybrid) or cosine similarity (vector). Compare scores only
+                  else RRF score (hybrid), BM25 score (bm25) or cosine similarity (vector). Compare scores only
                   within one pipeline setting.
     citation_key  stable across re-ingests, e.g. "atp3-01-81.pdf#14". chunk_id (the DB UUID)
                   changes on every --rebuild, so never store it as a citation.
@@ -136,10 +136,15 @@ class Retriever:
         pipeline = pipeline or Pipeline()
         pool = max(pipeline.fetch_k or top_k * pipeline.fetch_multiplier, top_k)
 
-        hits = self._candidates(hybrid.vector_hits, self._embedder, self._store, query, pool, source_filter)
-        if pipeline.candidates == "hybrid":
-            keyword = self._candidates(self._bm25.search, query, pool, source_filter)
-            hits = _rrf(hits, keyword)[:pool]
+        mode = pipeline.candidates
+        vector = (self._candidates(hybrid.vector_hits, self._embedder, self._store, query, pool, source_filter)
+                  if mode in ("vector", "hybrid") else [])
+        keyword = (self._candidates(self._bm25.search, query, pool, source_filter)
+                   if mode in ("bm25", "hybrid") else [])
+        if mode == "hybrid":
+            hits = _rrf(vector, keyword)[:pool]
+        else:
+            hits = vector if mode == "vector" else keyword
         if pipeline.rerank:
             hits = self._rerank(query, hits, pipeline.reranker)
         return [_to_passage(h, pipeline) for h in hits[:top_k]]
@@ -192,6 +197,8 @@ def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
         score = hit["score"]
     elif pipeline.candidates == "hybrid":
         score = hit["rrf"]
+    elif pipeline.candidates == "bm25":
+        score = hit["bm25"]
     else:
         score = hit["cosine"]
     idx = hit["metadata"].get("chunk_index")

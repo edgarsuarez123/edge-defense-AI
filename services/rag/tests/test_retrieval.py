@@ -27,6 +27,7 @@ QUERIES = {
 
 VECTOR_ONLY = Pipeline(candidates="vector", rerank=False)
 HYBRID_ONLY = Pipeline(candidates="hybrid", rerank=False)
+BM25_ONLY = Pipeline(candidates="bm25", rerank=False)
 
 
 def ids(passages):
@@ -177,6 +178,22 @@ def test_reranker_failure_raises_retrieval_error(make_retriever):
 
     with pytest.raises(RetrievalError, match="reranking"):
         make_retriever(reranker=Broken()).search(WIND)
+
+
+# --- bm25 candidates --------------------------------------------------------
+
+def test_bm25_mode_finds_the_keyword_chunk_without_the_embedder(make_retriever):
+    class NoEmbedder:
+        def embed_query(self, q):
+            raise AssertionError("bm25 mode must not embed the query")
+
+    got = make_retriever(embedder=NoEmbedder()).search(HYBRID_Q, top_k=3, pipeline=BM25_ONLY)
+    assert ids(got)[0] == ("charlie_hardware.pdf", 1)
+    assert [p.score for p in got] == sorted((p.score for p in got), reverse=True)
+
+
+def test_bm25_mode_with_no_matching_word_is_empty_not_an_error(retriever):
+    assert retriever.search("zzzznotaword", top_k=3, pipeline=BM25_ONLY) == []
 
 
 # --- pure function, no database --------------------------------------------
