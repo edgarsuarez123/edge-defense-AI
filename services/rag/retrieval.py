@@ -3,7 +3,7 @@ services/rag/retrieval.py — query -> ranked, cited passages.
 
 What it does:
     One front door, search(), runs the whole retrieval pipeline: embed the query, fetch
-    candidates (vector, or vector + keyword fused with RRF), optionally rerank with a
+    candidates (vector, BM25, or both fused with RRF; the searches are in hybrid.py), optionally rerank with a
     cross-encoder, and return the top_k passages with everything needed to cite them.
 
 What goes in / out:
@@ -19,7 +19,7 @@ How it fails:
 Why one module instead of five functions:
     The agent tool and the eval harness used to assemble the stages themselves, so what the
     eval scored could drift from what agents got. Now both cross this one interface; vector,
-    keyword, RRF, rerank and the SQL are private.
+    RRF, rerank and the SQL are private; the vector and BM25 searches live in hybrid.py.
 
 Dependencies are handed in (Retriever.__init__), not created inside, so tests build a
 Retriever with a fake embedder/reranker and a test database. `search()` uses the production
@@ -28,11 +28,11 @@ instance, built lazily so importing this module loads no models.
 
 import logging
 import os
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
+from services.rag import hybrid
 from services.rag.embedding import default_embedder
 from services.rag.store import ChunkStore, StoreError
 
@@ -41,12 +41,6 @@ logger = logging.getLogger(__name__)
 RRF_K = 60  # standard reciprocal-rank-fusion damping constant
 # Overridable so the eval can compare cross-encoders without code edits.
 DEFAULT_RERANKER = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-
-_STOPWORDS = frozenset(
-    "a an and are as at be but by can do does for from has have how i if in is it its "
-    "my of on or our so than that the their then there these they this to up was we "
-    "what when where which who why will with you your".split()
-)
 
 
 # ---------------------------------------------------------------------------
@@ -63,7 +57,7 @@ class Pipeline:
     Which stages run. Production agents use the default; the eval varies it.
     Not exposed to the LLM — the model cannot choose its own retrieval mode.
 
-    candidates       "vector" (pgvector HNSW) or "hybrid" (vector + keyword, fused by RRF)
+    candidates       "vector" (pgvector HNSW), "bm25" (keyword only) or "hybrid" (both, fused by RRF)
     rerank           run the cross-encoder over the candidate pool
     fetch_multiplier candidate pool = top_k * this (3x over-fetch gives the reranker room)
     fetch_k          fixed pool size; overrides the multiplier (the eval uses 30 everywhere)
@@ -76,7 +70,7 @@ class Pipeline:
     reranker: str | None = None
 
     def __post_init__(self):
-        if self.candidates not in ("vector", "hybrid"):
+        if self.candidates not in ("vector", "bm25", "hybrid"):
             raise ValueError(f"unknown retrieval mode: {self.candidates!r}")
 
 
@@ -86,7 +80,7 @@ class Passage:
     One retrieved chunk, ready to cite.
 
     score         ordering score of the LAST stage that ran: reranker score if reranked,
-                  else RRF score (hybrid) or cosine similarity (vector). Compare scores only
+                  else RRF score (hybrid), BM25 score (bm25) or cosine similarity (vector). Compare scores only
                   within one pipeline setting.
     citation_key  stable across re-ingests, e.g. "atp3-01-81.pdf#14". chunk_id (the DB UUID)
                   changes on every --rebuild, so never store it as a citation.
@@ -130,6 +124,7 @@ class Retriever:
         self._embedder = embedder
         self._get_reranker = get_reranker
         self._store = store
+        self._bm25 = hybrid.Bm25Searcher(store)
 
     def search(
         self,
@@ -141,41 +136,27 @@ class Retriever:
         pipeline = pipeline or Pipeline()
         pool = max(pipeline.fetch_k or top_k * pipeline.fetch_multiplier, top_k)
 
-        hits = self._vector_hits(query, pool, source_filter)
-        if pipeline.candidates == "hybrid":
-            hits = _rrf(hits, self._keyword_hits(query, pool, source_filter))[:pool]
+        mode = pipeline.candidates
+        vector = (self._candidates(hybrid.vector_hits, self._embedder, self._store, query, pool, source_filter)
+                  if mode in ("vector", "hybrid") else [])
+        keyword = (self._candidates(self._bm25.search, query, pool, source_filter)
+                   if mode in ("bm25", "hybrid") else [])
+        if mode == "hybrid":
+            hits = _rrf(vector, keyword)[:pool]
+        else:
+            hits = vector if mode == "vector" else keyword
         if pipeline.rerank:
             hits = self._rerank(query, hits, pipeline.reranker)
         return [_to_passage(h, pipeline) for h in hits[:top_k]]
 
-    # -- stage 1a: vector ---------------------------------------------------
+    # -- stage 1: candidates (vector, and BM25 in hybrid mode; both live in hybrid.py) ----
 
-    def _vector_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        # The Embedder adds the "search_query: " prefix nomic needs (see embedding.py).
+    @staticmethod
+    def _candidates(fn: Callable, *args) -> list[dict]:
+        """Run a candidate generator; any infrastructure failure becomes RetrievalError."""
         try:
-            query_vec = self._embedder.embed_query(query)
-        except Exception as e:
-            raise RetrievalError(f"embedding the query failed: {e}") from e
-        try:
-            return self._store.vector_search(query_vec, fetch_k, source_filter)
-        except StoreError as e:
-            raise RetrievalError(str(e)) from e
-
-    # -- stage 1b: keyword --------------------------------------------------
-
-    def _keyword_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        """
-        OR of the query's non-stopword terms against the full-text index (the store runs it).
-        Caveat: ts_rank_cd has no IDF, so rare terms are not weighted above common ones;
-        fusion + the cross-encoder compensate. Revisit with real BM25 if the eval says so.
-        """
-        terms = [
-            t for t in dict.fromkeys(re.findall(r"[a-z0-9]+", query.lower()))
-            if t not in _STOPWORDS and (len(t) > 1 or t.isdigit())
-        ]
-        try:
-            return self._store.keyword_search(terms, fetch_k, source_filter)
-        except StoreError as e:
+            return fn(*args)
+        except (StoreError, hybrid.EmbeddingError) as e:
             raise RetrievalError(str(e)) from e
 
     # -- stage 2: rerank ----------------------------------------------------
@@ -200,7 +181,7 @@ class Retriever:
 
 def _rrf(*ranked_lists: list[dict]) -> list[dict]:
     """Reciprocal rank fusion: score = sum over lists of 1/(RRF_K + rank). No score
-    normalization needed, which is why it suits mixing cosine similarity with ts_rank."""
+    normalization needed, which is why it suits mixing cosine similarity with BM25."""
     fused: dict[str, dict] = {}
     for lst in ranked_lists:
         for rank, c in enumerate(lst, start=1):
@@ -216,6 +197,8 @@ def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
         score = hit["score"]
     elif pipeline.candidates == "hybrid":
         score = hit["rrf"]
+    elif pipeline.candidates == "bm25":
+        score = hit["bm25"]
     else:
         score = hit["cosine"]
     idx = hit["metadata"].get("chunk_index")

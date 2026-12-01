@@ -9,7 +9,7 @@ import psycopg2
 import pytest
 
 from services.rag.store import ChunkStore, NewChunk, StoreError
-from services.rag.tests.fixtures import DIM, vec
+from services.rag.tests.fixtures import CHUNKS, DIM, vec
 
 
 def chunks(n, prefix="chunk"):
@@ -99,24 +99,23 @@ def test_vector_search_returns_hits_with_cosine_best_first(corpus):
     assert set(hits[0]) == {"id", "content", "source", "metadata", "cosine"}
 
 
-def test_keyword_search_finds_any_term_and_has_no_cosine(corpus):
-    hits = ChunkStore().keyword_search(["matrice", "300"], 5)
-    assert [h["metadata"]["chunk_index"] for h in hits] == [1]
-    assert hits[0]["source"] == "charlie_hardware.pdf" and hits[0]["cosine"] is None
+def test_all_chunks_returns_every_row_without_cosine(corpus):
+    hits = ChunkStore().all_chunks()
+    assert len(hits) == len(CHUNKS)
+    assert all(h["cosine"] is None and set(h) == {"id", "content", "source", "metadata", "cosine"} for h in hits)
 
 
-def test_keyword_search_with_no_terms_is_empty_without_touching_the_database(corpus):
-    def explode():
-        raise AssertionError("must not connect when there is nothing to search for")
-
-    assert ChunkStore(connect=explode).keyword_search([], 5) == []
-
-
-@pytest.mark.parametrize("search", ["vector", "keyword"])
-def test_source_prefix_restricts_documents_and_wildcards_are_literal(corpus, search):
+def test_corpus_signature_changes_when_a_document_is_added(corpus):
     store = ChunkStore()
-    run = (lambda p: store.vector_search(vec(weather=1.0), 20, p)) if search == "vector" else \
-          (lambda p: store.keyword_search(["wind", "jamming", "limit"], 20, p))
+    before = store.corpus_signature()
+    assert before[0] == len(CHUNKS)
+    store.add_document("new.pdf", chunks(1))
+    assert store.corpus_signature() != before
+
+
+def test_vector_source_prefix_restricts_documents_and_wildcards_are_literal(corpus):
+    store = ChunkStore()
+    run = lambda p: store.vector_search(vec(weather=1.0), 20, p)
     assert run("bravo") and all(h["source"].startswith("bravo") for h in run("bravo"))
     assert run("%") == [] and run("_lpha") == []  # wildcards match nothing, not everything
     assert run("alpha_flight") and all(h["source"] == "alpha_flight_rules.pdf" for h in run("alpha_flight"))

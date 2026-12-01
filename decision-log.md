@@ -939,3 +939,70 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 *Why inconclusive:* about 30% of answered questions (12-13 per corpus) produce no scorable claims, so each score rests on 14-15 questions. Two bugs found and fixed on the way: a refusal rule that dropped the claims of answers ending with "Not in the provided documents", and a claim parser that discarded the nested `[["claim"], ...]` form Qwen often returns.
 *Deferred fix (the option not taken now):* (1) constrain claim extraction (vLLM structured output, or one claim per line) until 35+ questions per corpus are scorable, then rerun both corpora; (2) stop penalizing claims that only restate the question's premise (e.g. `ac-01` "repair cost is $800"); (3) test the judge on near-miss claims, not just unrelated passages (the current calibration only proves it catches blatant errors); (4) when an API key exists, add a stronger judge (Claude) beside the local one.
 *Revisit when:* before the CI faithfulness gate is turned on, before Week 5 agent prompts are tuned against retrieved context, or if agent answers start lacking context (then raise `MAX_TOKENS`, bump `CHUNKER_VERSION`).
+
+---
+
+**[2026-12-01] Hybrid search split out of `retrieval.py` into `hybrid.py`**
+*Decision:* the keyword leg (query-term extraction, stopwords, the call to `store.keyword_search`) and RRF fusion moved to `services/rag/hybrid.py`. `retrieval.py` keeps the pipeline (embed -> candidates -> rerank -> `Passage`), the models and the public interface. SQL stays in `store.py`. Behaviour unchanged: 63 RAG tests pass (the RRF test moved with the code; 4 new pure tests for term extraction and cosine carry-over).
+*Why:* everything specific to "vector + keyword" is now in one file, so a real-BM25 experiment replaces code there and `retrieval.py` does not change. `hybrid.py` imports only `store`, never `retrieval`, so there is no cycle. `StoreError` still becomes `RetrievalError` in `retrieval.py`, so the failure contract (never turn an outage into "no results") stays in one place.
+*Alternatives considered:* leaving it in `retrieval.py` (the file keeps growing as retrieval options are added); moving the SQL into `hybrid.py` (splits SQL across two files, undoing the 2026-11-27 decision that `store.py` owns every statement); a `Retriever` subclass per mode (more machinery than one `if`).
+*Reversible:* yes, it is a pure move. Hybrid is still default OFF; this does not change the 2026-11 eval result.
+
+---
+
+**[2026-12-01] Hybrid keyword leg is now real BM25 (rank_bm25, in memory); `hybrid.py` = the two searches, `retrieval.py` = fusion**
+*Decision:* `hybrid.py` holds the two candidate generators, `vector_hits` and `Bm25Searcher`. `retrieval.py` calls them, fuses with RRF, reranks, and builds `Passage`s. Supersedes the same-day entry that put RRF in `hybrid.py`. The Postgres full-text keyword path (`store.keyword_search`, `ts_rank_cd`) and the hand-written stopword list are removed from the code.
+*Why BM25:* the 2026-11 hybrid loss had a known suspect, `ts_rank_cd` with no IDF (a common word scored like `M300`), and the stopword list was a workaround for it. BM25 weighs words by rarity, so it needs no stopword list. This is a new, untested ranker: **the earlier "hybrid lost" result does not apply to it**, and hybrid stays default OFF until the eval is rerun on `recursive-v1`.
+*Index lifecycle:* built lazily from `store.all_chunks()`, rebuilt when `store.corpus_signature()` (row count, newest `created_at`) changes, so an ingest or `--rebuild` is picked up on the next search with no restart. Cost: one cheap query per hybrid search. Rebuild over 648 chunks ~0.08s.
+*Tradeoffs:* the index lives in process memory, not Postgres, so each process builds its own copy (fine for one edge node; at ~100k+ chunks `all_chunks()` needs paging or a DB-side BM25 such as ParadeDB `pg_search`). `source_filter` for BM25 is a Python `startswith`, so `%`/`_` are literal by construction. BM25 returns only chunks sharing a word with the query, never zero-score padding.
+*Left in place:* the `content_tsv` column and GIN index from migration 0002 are now unused. Dropping them needs a migration; deferred.
+*Alternatives considered:* `langchain` `BM25Retriever` / `EnsembleRetriever` (adds a dependency and its own retriever types for ~10 lines of RRF we own; it wraps the same `rank_bm25`); ParadeDB `pg_search` (new extension to justify on an edge node); keep Postgres FTS (known IDF weakness).
+*Revisit when:* the hybrid eval on recursive-v1 shows BM25 helps (turn hybrid on) or not (remove `rank_bm25` and the BM25 leg).
+
+**[2026-12-01] BM25 hybrid eval result (recursive-v1 256, 43 answerable queries): no ship signal; hybrid stays default OFF**
+Six orderings, same 30-chunk pool (`evals/reports/rag_retrieval_bm25-recursive-v1-256.md`). One query = 0.023 of hit rate, so differences under ~0.05 are noise.
+
+| | vector | bm25 | hybrid | rerank (vector) | bm25_rerank | hybrid_rerank |
+|---|---|---|---|---|---|---|
+| MRR | 0.647 | 0.436 | 0.659 | 0.680 | 0.650 | 0.678 |
+| hit@1 | 0.535 | 0.326 | 0.535 | 0.581 | 0.558 | 0.605 |
+| hit@5 | 0.814 | 0.581 | 0.837 | 0.791 | 0.767 | 0.767 |
+
+*Read:* BM25 alone is much weaker than vector. Fused (no rerank) it edges vector (hit@5 0.837 vs 0.814; all 8 acronym queries hit), unlike the old `ts_rank_cd` hybrid that lost. After the cross-encoder the gain disappears: hybrid_rerank vs rerank is +1 query at hit@1, -1 at hit@5. The no-rerank columns diagnose the candidate stage only; production always reranks, so the decision rests on the reranked columns.
+*Decision:* do not enable hybrid. Production stays `vector` + rerank. Keep the BM25 code (cheap, tested). *Not tested:* mxbai reranker with hybrid, a larger golden set, a per-query-type switch (acronym-looking queries to hybrid). *Revisit when:* the golden set is larger or the reranker changes.
+
+---
+
+**[2026-12-01] Golden set relabeled by verbatim quote; a chunk is relevant only if it contains the quote**
+*Decision:* every answerable gold entry in `evals/golden/rag_golden.jsonl` now carries a `quote`: one verbatim sentence (8-30 words, mostly under 20) from its PDF page. `evals/metrics/quote_match.py` counts a retrieved chunk as relevant when at least 80% of the quote's 3-word runs appear in it. `rag_retrieval_eval.py` defaults to `--labels quote`; `--labels page` keeps the old page-overlap scoring. Supersedes the 2026-11-05 "label by page range" choice for scoring; the page fields stay in the file.
+*Why:* page labels counted any chunk on the right page as correct. At 256 tokens a page holds several chunks, so hit@k and precision@k were inflated. Quotes keep the property that made pages attractive (they survive any re-chunking, unlike chunk IDs) and add chunk precision. Of 73 quotes, 69 match exactly one chunk, 3 match two, 1 matches three, and none are unreachable.
+*Guards:* `validate_golden_quotes.py` checks each quote appears word for word on its gold pages and is the right length (tested to reject altered and wrong-page quotes). The eval header lists any quote no chunk contains.
+*Effect (same retrieval, same 43 queries):* page labels reproduce the earlier report exactly (refactor is behaviour-safe). Quote labels are stricter:
+
+| | rerank (vector) page -> quote | hybrid_rerank page -> quote |
+|---|---|---|
+| MRR | 0.680 -> 0.595 | 0.678 -> 0.593 |
+| hit@1 | 0.581 -> 0.465 | 0.605 -> 0.488 |
+| hit@5 | 0.791 -> 0.744 | 0.767 -> 0.721 |
+
+Under quote labels the reranker no longer improves hit@1 over plain vector (0.465 vs 0.465; it did by +0.046 under page labels); it still helps hit@3 (0.558 -> 0.698) and MRR (0.563 -> 0.595). hybrid_rerank vs rerank is still within one or two queries: the 2026-12-01 "do not enable hybrid" decision stands.
+*Limits:* one quote per gold entry, so an answer spread over several sentences is credited to whichever chunk holds the chosen one. The quotes were drafted by Claude from ranked page sentences and are pending a human relevance review (`evals/golden/QUOTE_REVIEW.md`). `evals/golden/parts/` (untracked source files) no longer match the golden file.
+*Revisit when:* the human review changes labels (rerun), the chunk size or overlap changes (re-run the reachability check; quotes over ~20 words can straddle two chunks), or the golden set grows.
+
+---
+
+**[2026-12-01] Retrieval improvement ideas to check (hypotheses from the quote-label eval, NOT decisions)**
+*Where retrieval fails (quote labels, vector + rerank, 43 answerable queries):* hit@5 0.744 overall. By type, recall@5 / hit@5: acronym 1.00 / 1.00, factoid 0.67 / 0.83, paraphrase 0.64 / 0.71, **multihop 0.33 / 0.60**. 11 queries miss entirely (see the report's Misses list). Hybrid and BM25 did not change this (2026-12-01 results above), so the cause is not keyword vs meaning.
+
+| # | Idea | What the misses suggest | How to test | Cost |
+|---|---|---|---|---|
+| 1 | **Multihop: split the query into sub-queries**, retrieve each, merge (RRF) | Multihop recall@5 is 0.33: one query embedding cannot land near two separate chunks (x-01, x-04, ac-11, ac-14, m300-10) | LLM rewrites a multi-part question into 2-3 searches; rerun eval, compare multihop recall@5 | An LLM call per query (latency on the edge node; Qwen is already local) |
+| 2 | **Wrong document ranked first**: restrict or boost by source | atp-06 and atp-11 top-1 came from a different document than the gold one (M300 manual / AC for ATP questions) | Classify the query's document first (or route by keywords), or add a document-level score; check whether gold doc is in top 30 pool but ranked low | A router, or a per-document first stage |
+| 3 | **Spec tables are one blob of numbers**: re-chunk tables (one row or one spec per chunk, or prepend the table header) | m300-02 (wind), m300-06 (payload): the answer is a row in a flattened table, whose chunk reads as numbers with no query words | Chunk tables separately, bump `CHUNKER_VERSION`, re-ingest, rerun eval | Chunker work; page-text extraction of tables is messy in pymupdf |
+| 4 | **Bigger reranker (mxbai)** | Rerank lifted hit@3 and MRR but not hit@1; a stronger reranker may fix ordering inside the pool | `--reranker mixedbread-ai/mxbai-rerank-base-v1` through the existing harness (earlier test on page labels: hit@5 0.884 vs 0.791) | About 6 s per query on CPU; undecided |
+| 5 | **Rewrite conversational queries** (HyDE or "restate as a document-style question") | ac-06, atp-05, atp-06 are scenario phrasing ("my coworker...", "we found a crashed quadcopter") far from manual wording | Generate a hypothetical answer or a keyword rewrite, embed that; rerun | An LLM call per query |
+| 6 | **Return more chunks to the agent, deduplicated** (k=8 with MRR-style diversity) | hit@10 is 0.814 vs hit@5 0.744: answers are often just outside the top 5 | Raise top_k in the tool; check faithfulness does not drop from extra context | More prompt tokens against the 8192 context |
+| 7 | **Grow and review the golden set first** | 43 queries: one query = 0.023, so most strategy gaps so far are within noise; quotes are model-drafted and unreviewed | Human review of `evals/golden/QUOTE_REVIEW.md`; add 30-50 queries, prioritising multihop | Labelling time; makes every other test trustworthy |
+
+*Suggested order:* 7 (cheap, makes everything else measurable), then 4 (one command), then 1 and 2 (biggest expected effect on multihop), then 3 and 5. Ideas 1, 2 and 5 add an LLM or router step to every search; weigh that against the edge-node latency budget before building.
+*Not expected to help:* more keyword work (BM25 tied or lost in every comparison), a different embedding model without first fixing the above (untested, large re-ingest cost).
