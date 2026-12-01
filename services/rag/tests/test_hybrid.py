@@ -1,30 +1,76 @@
-"""Pure-function tests for services/rag/hybrid.py: no database, no models."""
+"""Tests for services/rag/hybrid.py: tokenizer (pure), BM25 and vector candidates (fixture DB)."""
 
-from services.rag.hybrid import query_terms, rrf
+import pytest
 
-
-def test_rrf_rewards_appearing_in_both_lists():
-    a = {"id": "a", "cosine": 0.9}
-    b = {"id": "b", "cosine": None}
-    c = {"id": "c", "cosine": 0.5}
-    # a is rank 1 in list one and rank 2 in list two; b and c each appear once.
-    fused = rrf([a, c], [b, a])
-    assert [x["id"] for x in fused] == ["a", "b", "c"]
+from services.rag.hybrid import Bm25Searcher, EmbeddingError, tokenize, vector_hits
+from services.rag.store import ChunkStore
+from services.rag.tests.conftest import FakeEmbedder
+from services.rag.tests.fixtures import TRAP, vec
+from services.rag.tests.test_store import chunks
 
 
-def test_rrf_keeps_the_cosine_from_the_list_that_had_one():
-    kw_first = {"id": "a", "cosine": None}
-    vec = {"id": "a", "cosine": 0.8}
-    assert rrf([kw_first], [vec])[0]["cosine"] == 0.8
+def keys(hits):
+    return [(h["source"], h["metadata"]["chunk_index"]) for h in hits]
 
 
-def test_query_terms_drops_stopwords_and_duplicates_keeps_order():
-    assert query_terms("What is the wind limit of the Wind sensor") == ["wind", "limit", "sensor"]
+# --- tokenizer (no database) -------------------------------------------------
+
+def test_tokenize_lowercases_and_keeps_part_numbers_whole():
+    assert tokenize("Matrice M300 RTK, part 2") == ["matrice", "m300", "rtk", "part", "2"]
 
 
-def test_query_terms_keeps_part_numbers_and_single_digits():
-    assert query_terms("M300 RTK part 2") == ["m300", "rtk", "part", "2"]
+def test_tokenize_splits_on_punctuation_and_underscores():
+    assert tokenize("AC_107-2A") == ["ac", "107", "2a"]
 
 
-def test_query_terms_empty_when_only_stopwords():
-    assert query_terms("what is the") == []
+# --- BM25 --------------------------------------------------------------------
+
+def test_bm25_ranks_the_rare_word_match_first(corpus):
+    hits = Bm25Searcher(ChunkStore()).search("Matrice 300 RTK wind limit", 5)
+    assert keys(hits)[0] == TRAP  # matrice/300/rtk appear in one chunk only: high IDF
+    assert all(h["bm25"] > 0 and h["cosine"] is None for h in hits)
+    assert [h["bm25"] for h in hits] == sorted((h["bm25"] for h in hits), reverse=True)
+
+
+def test_bm25_returns_only_chunks_that_share_a_word(corpus):
+    hits = Bm25Searcher(ChunkStore()).search("spoofing", 10)
+    assert keys(hits) == [("bravo_counter_uas.pdf", 1)]  # not padded with zero-score chunks
+
+
+@pytest.mark.parametrize("query", ["", "!!!", "zzzznotaword"])
+def test_bm25_with_no_matching_words_is_empty(corpus, query):
+    assert Bm25Searcher(ChunkStore()).search(query, 5) == []
+
+
+def test_bm25_respects_fetch_k(corpus):
+    assert len(Bm25Searcher(ChunkStore()).search("wind", 1)) == 1
+
+
+def test_bm25_source_prefix_restricts_documents_and_wildcards_are_literal(corpus):
+    s = Bm25Searcher(ChunkStore())
+    assert {h["source"] for h in s.search("wind", 10, "bravo")} == {"bravo_counter_uas.pdf"}
+    assert s.search("wind", 10, "%") == [] and s.search("wind", 10, "_lpha") == []
+
+
+def test_bm25_sees_documents_ingested_after_the_index_was_built(corpus):
+    store = ChunkStore()
+    searcher = Bm25Searcher(store)
+    assert searcher.search("chunk", 5) == []  # builds the index
+    store.add_document("late.pdf", chunks(1))  # its content is "chunk 0"
+    assert [h["source"] for h in searcher.search("chunk", 5)] == ["late.pdf"]
+
+
+# --- vector ------------------------------------------------------------------
+
+def test_vector_hits_embeds_then_searches(corpus):
+    hits = vector_hits(FakeEmbedder({"wind limit": vec(weather=1.0)}), ChunkStore(), "wind limit", 2, None)
+    assert keys(hits) == [("alpha_flight_rules.pdf", 0), ("alpha_flight_rules.pdf", 1)]
+
+
+def test_vector_hits_wraps_an_embedder_crash(corpus):
+    class Broken:
+        def embed_query(self, q):
+            raise RuntimeError("model gone")
+
+    with pytest.raises(EmbeddingError, match="embedding"):
+        vector_hits(Broken(), ChunkStore(), "x", 2, None)

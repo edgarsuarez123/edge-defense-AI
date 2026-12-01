@@ -11,3 +11,5 @@ psycopg2-binary>=2.9.0
 transformers>=4.40.0
 # langchain-text-splitters: RecursiveCharacterTextSplitter (the only LangChain piece RAG uses)
 langchain-text-splitters>=0.3.0
+# rank-bm25: BM25 keyword ranking for hybrid search (in-memory index, see hybrid.py)
+rank-bm25>=0.2.2

@@ -3,7 +3,7 @@ services/rag/retrieval.py — query -> ranked, cited passages.
 
 What it does:
     One front door, search(), runs the whole retrieval pipeline: embed the query, fetch
-    candidates (vector, or vector + keyword fused with RRF; see hybrid.py), optionally rerank with a
+    candidates (vector, or vector + BM25 fused with RRF; the two searches are in hybrid.py), optionally rerank with a
     cross-encoder, and return the top_k passages with everything needed to cite them.
 
 What goes in / out:
@@ -19,7 +19,7 @@ How it fails:
 Why one module instead of five functions:
     The agent tool and the eval harness used to assemble the stages themselves, so what the
     eval scored could drift from what agents got. Now both cross this one interface; vector,
-    rerank and the SQL are private, and the keyword leg + RRF live in hybrid.py.
+    RRF, rerank and the SQL are private; the vector and BM25 searches live in hybrid.py.
 
 Dependencies are handed in (Retriever.__init__), not created inside, so tests build a
 Retriever with a fake embedder/reranker and a test database. `search()` uses the production
@@ -38,6 +38,7 @@ from services.rag.store import ChunkStore, StoreError
 
 logger = logging.getLogger(__name__)
 
+RRF_K = 60  # standard reciprocal-rank-fusion damping constant
 # Overridable so the eval can compare cross-encoders without code edits.
 DEFAULT_RERANKER = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 
@@ -56,7 +57,7 @@ class Pipeline:
     Which stages run. Production agents use the default; the eval varies it.
     Not exposed to the LLM — the model cannot choose its own retrieval mode.
 
-    candidates       "vector" (pgvector HNSW) or "hybrid" (vector + keyword, fused by RRF)
+    candidates       "vector" (pgvector HNSW) or "hybrid" (vector + BM25, fused by RRF)
     rerank           run the cross-encoder over the candidate pool
     fetch_multiplier candidate pool = top_k * this (3x over-fetch gives the reranker room)
     fetch_k          fixed pool size; overrides the multiplier (the eval uses 30 everywhere)
@@ -123,6 +124,7 @@ class Retriever:
         self._embedder = embedder
         self._get_reranker = get_reranker
         self._store = store
+        self._bm25 = hybrid.Bm25Searcher(store)
 
     def search(
         self,
@@ -134,32 +136,22 @@ class Retriever:
         pipeline = pipeline or Pipeline()
         pool = max(pipeline.fetch_k or top_k * pipeline.fetch_multiplier, top_k)
 
-        hits = self._vector_hits(query, pool, source_filter)
+        hits = self._candidates(hybrid.vector_hits, self._embedder, self._store, query, pool, source_filter)
         if pipeline.candidates == "hybrid":
-            hits = hybrid.rrf(hits, self._keyword_hits(query, pool, source_filter))[:pool]
+            keyword = self._candidates(self._bm25.search, query, pool, source_filter)
+            hits = _rrf(hits, keyword)[:pool]
         if pipeline.rerank:
             hits = self._rerank(query, hits, pipeline.reranker)
         return [_to_passage(h, pipeline) for h in hits[:top_k]]
 
-    # -- stage 1a: vector ---------------------------------------------------
+    # -- stage 1: candidates (vector, and BM25 in hybrid mode; both live in hybrid.py) ----
 
-    def _vector_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        # The Embedder adds the "search_query: " prefix nomic needs (see embedding.py).
+    @staticmethod
+    def _candidates(fn: Callable, *args) -> list[dict]:
+        """Run a candidate generator; any infrastructure failure becomes RetrievalError."""
         try:
-            query_vec = self._embedder.embed_query(query)
-        except Exception as e:
-            raise RetrievalError(f"embedding the query failed: {e}") from e
-        try:
-            return self._store.vector_search(query_vec, fetch_k, source_filter)
-        except StoreError as e:
-            raise RetrievalError(str(e)) from e
-
-    # -- stage 1b: keyword --------------------------------------------------
-
-    def _keyword_hits(self, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-        try:
-            return hybrid.keyword_hits(self._store, query, fetch_k, source_filter)
-        except StoreError as e:
+            return fn(*args)
+        except (StoreError, hybrid.EmbeddingError) as e:
             raise RetrievalError(str(e)) from e
 
     # -- stage 2: rerank ----------------------------------------------------
@@ -181,6 +173,19 @@ class Retriever:
 # ---------------------------------------------------------------------------
 # Private helpers (pure)
 # ---------------------------------------------------------------------------
+
+def _rrf(*ranked_lists: list[dict]) -> list[dict]:
+    """Reciprocal rank fusion: score = sum over lists of 1/(RRF_K + rank). No score
+    normalization needed, which is why it suits mixing cosine similarity with BM25."""
+    fused: dict[str, dict] = {}
+    for lst in ranked_lists:
+        for rank, c in enumerate(lst, start=1):
+            entry = fused.setdefault(c["id"], {**c, "rrf": 0.0})
+            entry["rrf"] += 1.0 / (RRF_K + rank)
+            if entry.get("cosine") is None and c.get("cosine") is not None:
+                entry["cosine"] = c["cosine"]
+    return sorted(fused.values(), key=lambda c: c["rrf"], reverse=True)
+
 
 def _to_passage(hit: dict, pipeline: Pipeline) -> Passage:
     if pipeline.rerank:

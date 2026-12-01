@@ -2,14 +2,15 @@
 services/rag/store.py — the document_chunks table: every SQL statement lives here.
 
 What it does:
-    ChunkStore writes chunks (ingest) and reads them back by vector or keyword (retrieval).
+    ChunkStore writes chunks (ingest) and reads them back by vector search or in full (retrieval).
     Nothing outside this file contains SQL for document_chunks, so the table's columns, the
     metadata keys and the query shapes are defined in exactly one place.
 
 What goes in / out:
     add_document(source_doc, [NewChunk], rebuild) -> (inserted, skipped)
     vector_search(query_vector, limit, source_prefix)  -> list[Hit], best match first
-    keyword_search(terms, limit, source_prefix)        -> list[Hit], best match first
+    all_chunks()                                       -> list[Hit]
+    corpus_signature()                                 -> (row count, newest created_at)
     fingerprints(source_doc)                           -> versions stored for a document
 
 How it fails:
@@ -43,7 +44,7 @@ class StoreError(RuntimeError):
 
 
 class Hit(TypedDict):
-    """One row read back from the table. cosine is None for keyword hits."""
+    """One row read back from the table. cosine is None when the row was not found by vector search."""
     id: str  # DB UUID: changes on every --rebuild, never use it as a citation
     content: str
     source: str
@@ -181,31 +182,24 @@ class ChunkStore:
             for i, c, src, md, cos in rows
         ]
 
-    def keyword_search(self, terms: list[str], limit: int, source_prefix: str | None = None) -> list[Hit]:
-        """
-        Chunks containing ANY of the terms, ranked by Postgres full-text rank (the 'simple'
-        config: no stemming, no stopword removal, so acronyms and part numbers survive).
-        Caveat: ts_rank_cd has no IDF, so rare terms are not weighted above common ones.
-        """
-        if not terms:
-            return []
-        tsq = " | ".join(terms)
-        where, wparams = _where(source_prefix)
-        clause = "content_tsv @@ to_tsquery('simple', %s)"
-        where = f"{where} AND {clause}" if where else f"WHERE {clause}"
+    def all_chunks(self) -> list[Hit]:
+        """Every chunk (id, content, source, metadata; cosine None), in a stable order. The
+        BM25 index in hybrid.py is built from this. Fine at hundreds of chunks; at ~100k+ this
+        should become a paged read."""
         rows = self._fetch(
-            f"""
-            SELECT id, content, source_doc, metadata
-            FROM document_chunks {where}
-            ORDER BY ts_rank_cd(content_tsv, to_tsquery('simple', %s), 32) DESC
-            LIMIT %s
-            """,
-            [*wparams, tsq, tsq, limit],
+            "SELECT id, content, source_doc, metadata FROM document_chunks ORDER BY source_doc, id",
+            [],
         )
         return [
             {"id": str(i), "content": c, "source": src, "metadata": md or {}, "cosine": None}
             for i, c, src, md in rows
         ]
+
+    def corpus_signature(self) -> tuple[int, str | None]:
+        """(row count, newest created_at). Changes after any ingest or --rebuild, so a cached
+        BM25 index can tell it is stale with one cheap query instead of re-reading the corpus."""
+        ((n, newest),) = self._fetch("SELECT count(*), max(created_at)::text FROM document_chunks", [])
+        return n, newest
 
     def fingerprints(self, source_doc: str) -> list[dict]:
         """

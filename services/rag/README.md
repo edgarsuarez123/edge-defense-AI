@@ -16,7 +16,7 @@ INGEST (offline batch, manual)          RETRIEVE (every agent tool call)
       │       skip up-to-date docs            │
       ▼                                       ▼
  [chunking.py] recursive 256-token       candidates: vector (pgvector HNSW)
-      │        chunks with page spans     and optionally keyword + RRF fusion
+      │        chunks with page spans     and optionally BM25 + RRF fusion
       ▼                                       │
  embed with nomic                             ▼
  ("search_document: ...")                 rerank (cross-encoder)
@@ -30,11 +30,11 @@ INGEST (offline batch, manual)          RETRIEVE (every agent tool call)
 
 | File | Job | Status |
 |---|---|---|
-| `retrieval.py` | query -> ranked cited passages. The public interface lives here. Runs embed -> candidates -> rerank. | deepened |
-| `hybrid.py` | the keyword leg (query terms -> `store.keyword_search`) and RRF fusion. Default OFF (`Pipeline(candidates="hybrid")`). Imports only `store`; `retrieval.py` imports it. A BM25 experiment would change only this file. | new |
+| `retrieval.py` | query -> ranked cited passages. The public interface lives here. Calls `hybrid.py` for candidates, fuses them (RRF), reranks, builds `Passage`s. | deepened |
+| `hybrid.py` | the two candidate searches: `vector_hits` (embed + pgvector) and `Bm25Searcher` (in-memory BM25, rebuilt when `store.corpus_signature()` changes). No fusion, no rerank. | new |
 | `ingest.py` | CLI: stamp the file -> skip if the store already has that stamp -> else `chunking.chunk()` -> `embedding` -> `store.add_document()` (replaces the document's old chunks). No SQL left. | thin; reading may split out to `loading.py` |
 | `chunking.py` | one `chunk()`: LangChain `RecursiveCharacterTextSplitter` sized in nomic tokens (256, overlap 25); finds each chunk's page span. No section names. | deepened |
-| `store.py` | every SQL statement for `document_chunks`: write a document, vector search, keyword search, `fingerprints()`; the record shape; the Postgres connection | deepened |
+| `store.py` | every SQL statement for `document_chunks`: write a document, vector search, `all_chunks()` + `corpus_signature()` (feed the BM25 index), `fingerprints()`; the record shape; the Postgres connection | deepened |
 | `embedding.py` | text -> vectors: model, `search_query`/`search_document` prefixes, batching, `EMBEDDING_VERSION` | deepened |
 | `tests/` | fixture corpus, fake models, throwaway `edge_test` database | |
 

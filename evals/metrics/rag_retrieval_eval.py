@@ -38,7 +38,7 @@ logger = logging.getLogger("rag_eval")
 KS = (1, 3, 5, 10)
 FETCH_K = 30  # candidate pool for both orderings (production uses top_k*3 = 15 at k=5)
 CUTOFFS = (-4, -3, -2, -1, 0, 1, 2, 3)
-# vector = HNSW order; hybrid = vector+keyword RRF order; *rerank = cross-encoder over that pool
+# vector = HNSW order; hybrid = vector+BM25 RRF order; *rerank = cross-encoder over that pool
 PIPES = ("vector", "hybrid", "rerank", "hybrid_rerank")
 
 

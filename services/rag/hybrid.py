@@ -1,61 +1,102 @@
 """
-services/rag/hybrid.py — the keyword leg and the fusion step of hybrid search.
+services/rag/hybrid.py — the two candidate generators: vector search and BM25.
 
 What it does:
-    Turns a query into keyword terms, asks the store for keyword matches, and fuses that
-    ranking with the vector ranking using reciprocal rank fusion (RRF).
+    vector_hits: embed the query, ask pgvector for the nearest chunks (meaning match).
+    Bm25Searcher: rank chunks by BM25 over their words (exact-word match: part numbers,
+    acronyms, "M300"). The two find different things, which is why you fuse them.
 
-Why its own module:
-    retrieval.py owns the pipeline (embed -> candidates -> rerank -> Passage) and the models.
-    Everything specific to "vector + keyword" lives here, so a better keyword ranker (real
-    BM25) replaces code in one file and retrieval.py does not change.
+What it does NOT do:
+    Fuse the two lists (RRF), rerank, or build Passages. retrieval.py does that.
 
 What goes in / out:
-    keyword_hits(store, query, fetch_k, source_filter) -> list[hit dict]   (ranked, best first)
-    rrf(*ranked_lists)                                 -> list[hit dict]   (fused, with "rrf")
-    A hit dict is what ChunkStore returns: id, content, source, metadata, cosine.
+    vector_hits(embedder, store, query, k, source_prefix) -> list[hit dict], best first
+    Bm25Searcher(store).search(query, k, source_prefix)   -> list[hit dict], best first
+    A hit dict is what ChunkStore returns (id, content, source, metadata, cosine) plus
+    "bm25" on BM25 hits. BM25 returns ONLY chunks that share a word with the query; if
+    nothing matches it returns [] (it never pads the list with zero-score chunks).
 
 How it fails:
-    keyword_hits lets StoreError through; the caller (retrieval.py) turns it into RetrievalError.
-    Caveat: the store ranks with ts_rank_cd, which has no IDF, so rare terms are not weighted
-    above common ones. The cross-encoder compensates. Revisit with real BM25 if the eval says so.
+    StoreError (database) and EmbeddingError (embedder) propagate; retrieval.py turns both
+    into RetrievalError so an outage is never mistaken for "no results".
+
+BM25 vs the Postgres full-text search it replaces:
+    ts_rank_cd has no IDF (inverse document frequency): "the" counted as much as "M300", so we
+    needed a hand-kept stopword list. BM25 weighs a word by how rare it is across the corpus,
+    so common words fade out on their own and there is no stopword list.
+    The cost: the index lives in this process's memory, not in Postgres. It is rebuilt when
+    store.corpus_signature() changes (any ingest), so it cannot silently go stale.
 """
 
+import logging
 import re
+import threading
+
+import numpy as np
+from rank_bm25 import BM25Okapi
 
 from services.rag.store import ChunkStore
 
-RRF_K = 60  # standard reciprocal-rank-fusion damping constant
-
-_STOPWORDS = frozenset(
-    "a an and are as at be but by can do does for from has have how i if in is it its "
-    "my of on or our so than that the their then there these they this to up was we "
-    "what when where which who why will with you your".split()
-)
+logger = logging.getLogger(__name__)
 
 
-def query_terms(query: str) -> list[str]:
-    """Lowercased, de-duplicated (order kept) alphanumeric terms, minus stopwords and
-    single letters. Single digits are kept: 'M300' and 'Part 2' matter in this corpus."""
-    return [
-        t for t in dict.fromkeys(re.findall(r"[a-z0-9]+", query.lower()))
-        if t not in _STOPWORDS and (len(t) > 1 or t.isdigit())
-    ]
+class EmbeddingError(RuntimeError):
+    """The query could not be embedded."""
 
 
-def keyword_hits(store: ChunkStore, query: str, fetch_k: int, source_filter: str | None) -> list[dict]:
-    """Chunks matching ANY query term, best first. [] if the query has no usable terms."""
-    return store.keyword_search(query_terms(query), fetch_k, source_filter)
+def tokenize(text: str) -> list[str]:
+    """Lowercase alphanumeric words. 'M300' stays one token; 'AC_107-2A' -> ac, 107, 2a.
+    Used for BOTH the chunks and the query: they must be split identically or nothing matches."""
+    return re.findall(r"[a-z0-9]+", text.lower())
 
 
-def rrf(*ranked_lists: list[dict]) -> list[dict]:
-    """Reciprocal rank fusion: score = sum over lists of 1/(RRF_K + rank). No score
-    normalization needed, which is why it suits mixing cosine similarity with ts_rank."""
-    fused: dict[str, dict] = {}
-    for lst in ranked_lists:
-        for rank, c in enumerate(lst, start=1):
-            entry = fused.setdefault(c["id"], {**c, "rrf": 0.0})
-            entry["rrf"] += 1.0 / (RRF_K + rank)
-            if entry.get("cosine") is None and c.get("cosine") is not None:
-                entry["cosine"] = c["cosine"]
-    return sorted(fused.values(), key=lambda c: c["rrf"], reverse=True)
+def vector_hits(embedder, store: ChunkStore, query: str, fetch_k: int, source_prefix: str | None) -> list[dict]:
+    # The Embedder adds the "search_query: " prefix nomic needs (see embedding.py).
+    try:
+        query_vec = embedder.embed_query(query)
+    except Exception as e:
+        raise EmbeddingError(f"embedding the query failed: {e}") from e
+    return store.vector_search(query_vec, fetch_k, source_prefix)
+
+
+class Bm25Searcher:
+    """BM25 over every chunk, built lazily and rebuilt whenever the corpus changes."""
+
+    def __init__(self, store: ChunkStore):
+        self._store = store
+        self._lock = threading.Lock()  # one rebuild at a time if agents search concurrently
+        self._signature = None
+        self._chunks: list[dict] = []
+        self._bm25: BM25Okapi | None = None
+
+    def search(self, query: str, fetch_k: int, source_prefix: str | None = None) -> list[dict]:
+        self._refresh()
+        terms = tokenize(query)
+        if self._bm25 is None or not terms:
+            return []
+        scores = self._bm25.get_scores(terms)
+        hits = []
+        for i in np.argsort(-scores):  # best first
+            if scores[i] <= 0:
+                break  # the rest share no word with the query
+            chunk = self._chunks[i]
+            # In Python startswith, so "%" and "_" are plain characters (no LIKE wildcards).
+            if source_prefix and not chunk["source"].startswith(source_prefix):
+                continue
+            hits.append({**chunk, "bm25": float(scores[i])})
+            if len(hits) == fetch_k:
+                break
+        return hits
+
+    def _refresh(self) -> None:
+        signature = self._store.corpus_signature()
+        if signature == self._signature:
+            return
+        with self._lock:
+            if signature == self._signature:  # another thread rebuilt while we waited
+                return
+            chunks = self._store.all_chunks()
+            self._chunks = chunks
+            self._bm25 = BM25Okapi([tokenize(c["content"]) for c in chunks]) if chunks else None
+            self._signature = signature
+            logger.info(f"BM25 index rebuilt over {len(chunks)} chunks")

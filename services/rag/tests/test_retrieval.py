@@ -12,7 +12,7 @@ Known ranking, query "wind limit" = pure weather axis (cosine to each chunk):
 import psycopg2
 import pytest
 
-from services.rag.retrieval import Pipeline, RetrievalError, Retriever
+from services.rag.retrieval import Pipeline, RetrievalError, Retriever, _rrf
 from services.rag.store import ChunkStore
 from services.rag.tests.conftest import FakeEmbedder, FakeReranker
 from services.rag.tests.fixtures import TRAP, vec
@@ -177,3 +177,18 @@ def test_reranker_failure_raises_retrieval_error(make_retriever):
 
     with pytest.raises(RetrievalError, match="reranking"):
         make_retriever(reranker=Broken()).search(WIND)
+
+
+# --- pure function, no database --------------------------------------------
+
+def test_rrf_rewards_appearing_in_both_lists():
+    a = {"id": "a", "cosine": 0.9}
+    b = {"id": "b", "cosine": None}
+    c = {"id": "c", "cosine": 0.5}
+    # a is rank 1 in list one and rank 2 in list two; b and c each appear once.
+    fused = _rrf([a, c], [b, a])
+    assert [x["id"] for x in fused] == ["a", "b", "c"]
+
+
+def test_rrf_keeps_the_cosine_from_the_list_that_had_one():
+    assert _rrf([{"id": "a", "cosine": None}], [{"id": "a", "cosine": 0.8}])[0]["cosine"] == 0.8
