@@ -604,24 +604,22 @@ App
 
 ### 6.2 Chunking Strategy
 
-Semantic-first, token-capped:
+> **Superseded 2026-11-30** (see `decision-log.md`, "one LangChain recursive splitter"). The
+> original design was semantic-first (section boundaries, 512 cap). It was replaced because the
+> measured retrieval was equal or better without section logic.
+
+Recursive, token-capped, page-aware (`chunker_version` `recursive-v1`):
 
 ```python
-def chunk_document(text: str, max_tokens: int = 512) -> list[str]:
-    # 1. Split on section boundaries (numbered headings, paragraph breaks).
-    #    Military manuals have numbered sections -- section-boundary chunks
-    #    are semantically coherent and cite cleanly.
-    sections = split_on_section_boundaries(text)
-
-    # 2. Cap oversized sections with sliding window
-    chunks = []
-    for section in sections:
-        if token_count(section) <= max_tokens:
-            chunks.append(section)
-        else:
-            chunks.extend(sliding_window(section, max_tokens, overlap=50))
-    return chunks
+def chunk(pages: list[str], tokenizer, max_tokens: int = 256, overlap: int = 25) -> list[Chunk]:
+    # 1. Join pages with "\n", split with LangChain's RecursiveCharacterTextSplitter
+    #    (paragraph -> line -> sentence -> word), sized in nomic-embed tokens.
+    # 2. Locate each chunk in the joined text and map its offsets to page_start/page_end.
+    # No section path: citations are document + page.
 ```
+
+Each document is stamped (`source_hash`, `chunker_version`, `embedding_version`); ingest skips
+up-to-date documents and replaces stale ones in one transaction.
 
 ### 6.3 Retrieval Pipeline
 

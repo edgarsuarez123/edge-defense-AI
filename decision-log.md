@@ -894,3 +894,30 @@ The paragraph/sentence fallback chunker, its sliding window and the tokenizer lo
 *Verification:* new ingest code run end-to-end on the three real PDFs into a scratch database, compared row by row with the real corpus (content, hash, metadata, embeddings); full eval through the new store compared with the pre-refactor baseline.
 
 *Not changed:* connection per call stays (see the 2026-11-27 connection entry); a psycopg 3 pool will be a change local to this one file.
+
+---
+
+**[2026-11-30] Chunking: one LangChain recursive splitter at 256/25 tokens replaces the TOC and paragraph tiers; every document carries a stamp**
+`chunking.chunk()` now joins a document's pages with `"\n"`, splits with `langchain-text-splitters` `RecursiveCharacterTextSplitter` (separators `["\n\n", "\n", ". ", " ", ""]`, `keep_separator="end"`), and maps each chunk to its page span. `chunker_version` is `recursive-v1`. The hand-written TOC chunker (`toc-v1`, ~300 lines) and the paragraph tier are deleted. Only the splitter package is used from LangChain: the vector store and retriever wrappers were not adopted (the `document_chunks` schema, nomic prefixes, reranker and `RetrievalError` behaviour would all still be ours, so they would replace SQL with different SQL, not remove decisions).
+
+| Option (same golden set, 43 answerable queries, rerank pipeline) | hit@1 | hit@5 | MRR | Section path kept? |
+|---|---|---|---|---|
+| toc-v1, 512 cap (old) | 22 | 34 | 0.637 | yes |
+| recursive 512/50 | 22 | 33 | 0.617 | no |
+| recursive 460/50 | 23 | 34 | 0.635 | no |
+| **recursive 256/25 (chosen)** | **25** | 34 | **0.680** | no |
+
+*Supersedes:* `architecture-design.md` §6.2 ("semantic-first, section boundaries, 512 cap"). Revisited because measured retrieval is equal or better without section logic, and the logic was the largest and least testable piece of the RAG package. Vector-only numbers: hit@5 36 (toc-v1) vs 35 (256); 256 loses vector hit@3 (30 vs 32). With n=43 one query is 2.3 points, so differences of 1-3 queries are within noise. The consistent trend (256 >= 460 >= 512) is the evidence, not any single cell.
+
+*What is lost:* `section_path` / `section_level` (the tool still returns `section_path`, now `null`) and the `"<doc> > <section>"` breadcrumb on embedded text. Citations keep document (`source`), `page_start`/`page_end` and `citation_key`. `.txt` files have no page numbers (`None`, deliberately: a made-up "page 1" is a false citation).
+
+*Details that are easy to get wrong:*
+- **Size ruler is the nomic tokenizer, not Qwen.** Measured on all 418 old chunks: nomic and the MiniLM reranker tokenizer give identical counts; Qwen counted ~13% higher on average. The reranker's 512-token limit is shared with the query, so 512-token chunks can be cut (7% of old chunks were within 40 tokens of it). 256 removes that risk.
+- **Page numbers do not use `add_start_index`.** LangChain computes the search offset as `index + previous_chunk_len - chunk_overlap` (base.py), mixing characters with an overlap measured in tokens, so it can miss the true start. We locate each chunk with `text.find(chunk, previous_start + 1)` and log a warning on a miss.
+- **Page break glue is `"\n"`.** Page breaks rank as line breaks, below paragraph breaks. A chunk crosses a page only when its pieces fit together; a page larger than the cap is split inside itself and never merges with the next page's start.
+- **`chunk_overlap` follows `length_function`**, i.e. tokens here, despite LangChain's docstring saying characters.
+
+*Stamp and re-ingest:* every chunk stores `source_hash` (file SHA-256, 16 hex), `chunker_version` and `embedding_version` (`nomic-embed-text-v1.5/plain-v1`; the format tag is bumped by hand when `passage_input()` changes, because the model name alone cannot tell formats apart). `ingest` skips a document before chunking or embedding when `store.fingerprints()` returns exactly one combination equal to today's; otherwise (new, edited, changed chunker/embedder, mixed or unstamped rows) it replaces all of that document's chunks in one transaction, so stale rows cannot survive beside new ones. `--rebuild` now means "force every document". Easy to reverse: constants in `chunking.py` and `embedding.py`; changing them re-ingests automatically once the version string changes.
+
+*Not measured:* answer quality (faithfulness) with 256-token chunks (less context per chunk); the interaction with the mxbai reranker; sizes between or below the three tested.
+*Revisit when:* the faithfulness eval exists and shows answers lacking context (raise `MAX_TOKENS`), a use case needs section-level citations, or the corpus gains documents with strong structure the splitter handles badly.

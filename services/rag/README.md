@@ -12,18 +12,18 @@ INGEST (offline batch, manual)          RETRIEVE (every agent tool call)
  data/docs/*.pdf                         query text
       │                                       │
       ▼                                       ▼
- [ingest.py]  load pages + TOC           [retrieval.py]  embed query
-      │       (pymupdf)                       │
+ [ingest.py]  load pages (pymupdf);       [retrieval.py]  embed query
+      │       skip up-to-date docs            │
       ▼                                       ▼
- [chunking.py] TOC-driven chunks         candidates: vector (pgvector HNSW)
-      │        with section + pages       and optionally keyword + RRF fusion
+ [chunking.py] recursive 256-token       candidates: vector (pgvector HNSW)
+      │        chunks with page spans     and optionally keyword + RRF fusion
       ▼                                       │
  embed with nomic                             ▼
  ("search_document: ...")                 rerank (cross-encoder)
       │                                       │
       ▼                                       ▼
  document_chunks table  ◄───────────────  list[Passage] with citation_key,
- (Postgres + pgvector)                     section_path, page_start/end
+ (Postgres + pgvector)                     source, page_start/end
 ```
 
 ## Files
@@ -31,14 +31,21 @@ INGEST (offline batch, manual)          RETRIEVE (every agent tool call)
 | File | Job | Status |
 |---|---|---|
 | `retrieval.py` | query -> ranked cited passages. The public interface lives here. | deepened |
-| `ingest.py` | CLI: read file -> `chunking.chunk()` -> `embedding` -> `store.add_document()`. No SQL left. | thin; reading may split out to `loading.py` |
-| `chunking.py` | one `chunk()` front door picks a tier per document: TOC-driven (section path + exact pages) or paragraph fallback. Semantic/recursive tiers will slot in behind it. | deepened |
-| `store.py` | every SQL statement for `document_chunks`: write a document, vector search, keyword search; the record shape; the Postgres connection | deepened |
+| `ingest.py` | CLI: stamp the file -> skip if the store already has that stamp -> else `chunking.chunk()` -> `embedding` -> `store.add_document()` (replaces the document's old chunks). No SQL left. | thin; reading may split out to `loading.py` |
+| `chunking.py` | one `chunk()`: LangChain `RecursiveCharacterTextSplitter` sized in nomic tokens (256, overlap 25); finds each chunk's page span. No section names. | deepened |
+| `store.py` | every SQL statement for `document_chunks`: write a document, vector search, keyword search, `fingerprints()`; the record shape; the Postgres connection | deepened |
+| `embedding.py` | text -> vectors: model, `search_query`/`search_document` prefixes, batching, `EMBEDDING_VERSION` | deepened |
 | `tests/` | fixture corpus, fake models, throwaway `edge_test` database | |
 
-| `embedding.py` | text -> vectors: model, `search_query`/`search_document` prefixes, breadcrumb, batching | deepened |
+Planned (see `decision-log.md`): `loading.py`, `config.py`.
 
-Planned (see `decision-log.md`): `loading.py`, `config.py`, a semantic/recursive chunking tier.
+## Re-ingest rules
+
+Every chunk carries `source_hash` (file bytes), `chunker_version` and `embedding_version`. A
+document is skipped when the store holds exactly one stamp and it equals today's. Anything else
+replaces that document's chunks in one transaction: an edited file, a changed chunker or
+embedder (bump `CHUNKER_VERSION` / `EMBEDDING_VERSION` when you change them), mixed or old
+unstamped rows. `--rebuild` forces every document.
 
 ## Public surface
 
@@ -58,7 +65,8 @@ passages[0].page_start     # e.g. 25
 ## Running things
 
 ```
-python -m services.rag.ingest --source data/docs/ --rebuild   # re-ingest (load .env first)
+python -m services.rag.ingest --source data/docs/             # new/changed docs only (load .env first)
+python -m services.rag.ingest --source data/docs/ --rebuild   # force every document
 python -m pytest services/rag -q                              # needs Postgres on :5433
 python -m evals.metrics.rag_retrieval_eval --label <name>     # retrieval quality on the golden set
 ```

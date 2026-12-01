@@ -8,9 +8,15 @@ What it does:
     document's outline.
 
 Size is counted in nomic-embed-text-v1.5 tokens. The MiniLM reranker uses the same
-vocabulary (measured: identical counts on all 418 chunks), so a chunk this size is read
-whole by both models. MAX_TOKENS is below 512 on purpose: the reranker's 512-token limit
-is shared with the user's question.
+vocabulary (measured: identical counts on all 418 chunks), so a chunk is read whole by both
+models. The reranker's 512-token limit is shared with the user's question, so chunks must
+leave room for it.
+
+Why 256 / 25: measured on the golden set (43 answerable queries, rerank pipeline) against
+toc-v1: 256 gave hit@1 25 (toc-v1 22) and MRR 0.680 (0.637); 460 tied toc-v1; 512 was worst
+(hit@5 33). Retrieval only: answer quality with less context per chunk is not measured.
+To change it: edit the two constants; ingest sees the stamp differ only if CHUNKER_VERSION
+also changes, so bump it (or run with --rebuild).
 """
 
 import bisect
@@ -23,8 +29,8 @@ from services.rag.embedding import MODEL_NAME
 logger = logging.getLogger(__name__)
 
 CHUNKER_VERSION = "recursive-v1"
-MAX_TOKENS = 460
-OVERLAP_TOKENS = 50
+MAX_TOKENS = 256
+OVERLAP_TOKENS = 25  # ~10% of MAX_TOKENS
 
 
 @dataclass

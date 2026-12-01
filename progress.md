@@ -4,6 +4,26 @@ Newest entry first. Each entry: what shipped, what's next, any blockers.
 
 ---
 
+## 2026-11-30 — Week 5 · Recursive chunking + per-document stamps (branch `feat/recursive-chunking`)
+
+### Done
+- **`chunking.py` rewritten** (308 -> ~110 lines): one LangChain `RecursiveCharacterTextSplitter`, nomic-token sizing, 256/25, page spans via `text.find`. TOC and paragraph tiers deleted. `chunker_version` `recursive-v1`.
+- **Chunk size chosen by eval** (43 answerable queries, rerank): 256 -> hit@1 25, MRR 0.680; toc-v1 22 / 0.637; 460 tied toc-v1; 512 worst. Retrieval only; faithfulness at 256 not measured.
+- **Per-document stamp** (`source_hash`, `chunker_version`, `embedding_version`): `ingest` skips up-to-date documents before chunking/embedding and replaces stale ones in one transaction. New `store.fingerprints()`; `EMBEDDING_VERSION` in `embedding.py`.
+- **Embedding text is plain** (`search_document: <text>`): breadcrumb and `PassageText` removed.
+- Tests: 59 pass (`python -m pytest services/rag -q`; chunker property tests use the real nomic tokenizer; `test_ingest.py` is mutation-checked).
+
+### Findings worth remembering
+- `add_start_index` is unsafe with token-based overlap (offset mixes characters and tokens); we locate chunks ourselves.
+- Nomic and MiniLM tokenizers count identically; Qwen counts ~13% higher. 512-token chunks can be cut at rerank time because the query shares the 512 limit.
+- Old note "66 tests" was wrong (master had ~55).
+
+### Branch status / open items
+- Real `edge` database still holds the toc-v1 corpus (418 chunks) until `python -m services.rag.ingest --source data/docs/` is run; the new corpus (648 chunks at 256) was only built in `edge_test`.
+- `feat/recursive-chunking` not pushed, NOT merged.
+
+---
+
 ## 2026-11-05 — Week 5 · RAG Retrieval Eval + Structure-Aware Chunking (branch `feat/rag-eval`)
 
 ### Done
